@@ -284,6 +284,8 @@ class BandPool {
           return;
         }
         if (message.type === "done") settle(resolve);
+        else if (message.code === "E_CANCELED") settle(() => reject(canceled()));
+        else if (message.code === "E_IO") settle(() => reject(ColorfmError.io(message.message)));
         else settle(() => reject(new Error(message.message)));
       };
       const onError = (error: Error): void => settle(() => reject(error));

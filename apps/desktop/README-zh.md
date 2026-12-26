@@ -12,8 +12,11 @@ macOS 桌面窗口（Tauri 2 + React 19 + Vite 7）。它是**唯一的交互界
 ```
 src/                      # 前端（React + TypeScript）
   App.tsx                 # 轮询会话、采纳/交还会话、设置上下文、⌘, 快捷键
-  Workspace.tsx           # 三联面板、缩放/平移、强度滑块、胶片条
-  SettingsSheet.tsx       # 设置面板（语言 / 输出位置 / 存储 / 关于）
+  Workspace.tsx           # 原片、调色预览、参考图和历史记录
+  PhotoControls.tsx       # 联动放大按钮、按住空格看原片、调色强度
+  ZoomableImage.tsx       # 原片和预览联动缩放，参考图独立缩放
+  lib/handoff.ts          # 生成 TIFF、通知插件导入、激活 Lightroom
+  SettingsSheet.tsx       # 设置面板（语言 / 外观 / 输出位置 / 存储 / 关于）
   icons.tsx               # 内联 SVG 图标
   lib/engine.ts           # 引擎 HTTP 客户端、错误码翻译
   lib/i18n.ts             # 中/英词表（扁平 key + {占位符}），缺 key 会显示 key 本身
@@ -40,7 +43,7 @@ src-tauri/
 | `pick_reference` / `pick_folder` | 原生选图 / 选目录面板（参考图接受任何 `public.image`，不再限定格式） |
 | `load_settings` / `save_settings` | `settings.json` 读写 |
 | `data_dir` | 数据目录，用于「在 Finder 中显示」 |
-| `cleanup_exports` | 清理 `lightroom/export-*`（保留仍被会话引用的） |
+| `cleanup_exports` | 按会话记录清理可删除的临时 TIFF，保留成片与未登记的文件 |
 | `delete_exported_file` | 写回成功后删掉该会话的中间 TIFF |
 | `reveal_in_finder` / `activate_lightroom` | Finder 定位、把 Lightroom 提到前台 |
 
@@ -49,6 +52,7 @@ src-tauri/
 存 `~/Library/Application Support/ColorFM-LR/settings.json`，改动即时生效：
 
 - `language`：`auto` / `zh-Hans` / `en`
+- `appearance` 默认为 `auto`（跟随系统），也可设为 `light` 或 `dark`。
 - `outputMode` + `outputFolder`：与原片同目录（默认）或指定文件夹
 - `deleteExportAfterWriteBack`：默认 `true`，写回成功即删 16-bit 导出
 - `window`：上次窗口尺寸，启动时恢复（全屏/最大化不记录）
@@ -80,17 +84,23 @@ npm run desktop:build    # 同上，产物是 .app
 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`~/.volta/bin`、`~/.local/bin`）——
 从 Finder 启动的进程几乎没有 `PATH`，这一步是必需的。
 
-**打包说明**：`.app` 目前只带窗口和模型，引擎以 Node 脚本形式运行，因此目标机器需要装 Node。
-要做成完全自包含的产物，需要把 `packages/engine/dist`、`packages/core/dist` 与生产依赖
-一起放进 `Contents/Resources/engine/`，并附带一个 Node 运行时（或打成 SEA）——这是遗留的
-打包工作，不影响开发态的一键启动。
+构建和开发启动前会检查模型。若 `models/colorfm_l.onnx` 缺失或链接失效，设置
+`COLORFM_MODEL` 指向可用的权重文件，或提供 `models/colorfm_l.onnx.src`。
+已有的有效模型会保留。
 
-## 交互约定
+打包时会将 Node、引擎、运行时依赖、模型和 Lightroom 插件一起放进应用。
+首次启动会安装缺失的插件。已有插件不会自动覆盖，升级时可在 Lightroom
+增效工具管理器中重新加载更新后的 `colorfm.lrplugin`。
 
-- 图片默认「适应窗口」；双击在 fit 与 1:1 之间切换（角标显示百分比）；双指或 ⌘+滚轮围绕光标缩放；放大后可拖拽。
-- 换照片（新会话/换历史）时缩放复位。
-- 写回完成后强度与「更换参考图」会锁住——此时源 TIFF 已是纯临时文件。
-- `error` 状态下「写回」仍可点，用于失败重试。
+## 调色与导入
+
+- 在 Lightroom Classic 中选中照片，通过「文件 → 增效工具额外信息 → ColorFM-LR → 处理当前照片…」启动。收到照片后可点击右栏或把参考图拖到窗口。
+- 生成预览后可以切换「三图」或「双图对比」。原片与预览联动缩放和拖动，参考图独立操作。按住空格可在预览位置查看原片，松开恢复。
+- 双击或点击「联动放大」查看预览图的 100% 像素比例，再次操作恢复适应窗口。如果小图已经按 100% 显示，则放大到 200%。双指或 ⌘ + 滚轮围绕指针缩放。换照片会复位。
+- 强度可拖动或输入 0–200%，回车提交，Esc 放弃，双击数值恢复 100%。更新进度显示在预览标题栏。只有最新预览已加载时才能生成成片。
+- 点击「生成并返回 Lightroom」会生成 TIFF、通知插件导入并激活 Lightroom。导入成功后不打开 Finder。需要时可手动定位结果文件。
+- 渲染失败可直接重试。若已生成 TIFF 但通知失败，可以继续导入。若只有激活失败，「切回 Lightroom」可再次切换窗口，不会重复导入。恢复之前的已渲染会话时仍需手动确认导入。
+- 有历史记录时，点工具栏的胶片图标可以展开或收起。窗口高度不超过 700 像素且有当前任务时，历史栏默认收起。
 
 ## 相关模块
 

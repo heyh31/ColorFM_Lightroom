@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 
 import { useI18n } from "./lib/i18n";
-import { saveSettings, type OutputMode, type Settings } from "./lib/settings";
+import { saveSettings, type Appearance, type OutputMode, type Settings } from "./lib/settings";
 import { CloseIcon, FolderIcon } from "./icons";
 
 type Props = {
@@ -36,6 +36,8 @@ export default function SettingsSheet({ settings, onChange, onClose }: Props) {
   const [dataDir, setDataDir] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const sheet = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
 
   useEffect(() => setDraft(settings), [settings]);
 
@@ -48,12 +50,51 @@ export default function SettingsSheet({ settings, onChange, onClose }: Props) {
       .catch(() => setDataDir(""));
   }, []);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+  useLayoutEffect(() => {
+    if (!opener.current && document.activeElement instanceof HTMLElement) {
+      opener.current = document.activeElement;
+    }
+    sheet.current?.querySelector("button")?.focus({ preventScroll: true });
+    return () => {
+      // React clears the workspace's inert attribute later in this commit.
+      queueMicrotask(() => {
+        if (!sheet.current && opener.current?.isConnected) {
+          opener.current.focus({ preventScroll: true });
+        }
+      });
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
+    // Stop shortcuts before they reach the workspace's window listeners, even
+    // if a click on a label has moved focus to the document body.
+    const onKey = (event: KeyboardEvent) => {
+      event.stopPropagation();
+      if (event.key === "Escape" && !event.isComposing) {
+        event.preventDefault();
+        onClose();
+      }
+      if (event.key !== "Tab" || !sheet.current) return;
+      const controls = Array.from(
+        sheet.current.querySelectorAll<HTMLElement>("button:enabled, input:enabled"),
+      );
+      if (!controls.length) return;
+      event.preventDefault();
+      const current = controls.findIndex((control) => control === document.activeElement);
+      const next = event.shiftKey
+        ? current <= 0
+          ? controls.length - 1
+          : current - 1
+        : (current + 1) % controls.length;
+      controls[next].focus();
+    };
+    const onKeyUp = (event: KeyboardEvent) => event.stopPropagation();
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("keyup", onKeyUp);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keyup", onKeyUp);
+    };
   }, [onClose]);
 
   const update = useCallback(
@@ -123,9 +164,16 @@ export default function SettingsSheet({ settings, onChange, onClose }: Props) {
     { id: "en", label: "English" },
   ];
 
+  const appearances: { id: Appearance; label: string }[] = [
+    { id: "auto", label: t("settings.appearance.auto") },
+    { id: "light", label: t("settings.appearance.light") },
+    { id: "dark", label: t("settings.appearance.dark") },
+  ];
+
   return (
     <div className="sheet-backdrop" onMouseDown={onClose}>
       <div
+        ref={sheet}
         className="sheet"
         role="dialog"
         aria-modal="true"
@@ -145,12 +193,28 @@ export default function SettingsSheet({ settings, onChange, onClose }: Props) {
             <div className="group-card">
               <div className="row">
                 <span className="row-label">{t("settings.language")}</span>
-                <div className="segmented">
+                <div className="segmented" role="group" aria-label={t("settings.language")}>
                   {languages.map((option) => (
                     <button
                       key={option.id}
                       className={draft.language === option.id ? "on" : ""}
+                      aria-pressed={draft.language === option.id}
                       onClick={() => void update({ language: option.id })}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="row">
+                <span className="row-label">{t("settings.appearance")}</span>
+                <div className="segmented" role="group" aria-label={t("settings.appearance")}>
+                  {appearances.map((option) => (
+                    <button
+                      key={option.id}
+                      className={draft.appearance === option.id ? "on" : ""}
+                      aria-pressed={draft.appearance === option.id}
+                      onClick={() => void update({ appearance: option.id })}
                     >
                       {option.label}
                     </button>
@@ -165,11 +229,12 @@ export default function SettingsSheet({ settings, onChange, onClose }: Props) {
             <div className="group-card">
               <div className="row">
                 <span className="row-label">{t("settings.output.location")}</span>
-                <div className="segmented">
+                <div className="segmented" role="group" aria-label={t("settings.output.location")}>
                   {modes.map((option) => (
                     <button
                       key={option.id}
                       className={draft.outputMode === option.id ? "on" : ""}
+                      aria-pressed={draft.outputMode === option.id}
                       onClick={() => void update({ outputMode: option.id })}
                     >
                       {option.label}
@@ -209,6 +274,7 @@ export default function SettingsSheet({ settings, onChange, onClose }: Props) {
                 <label className="switch">
                   <input
                     type="checkbox"
+                    aria-label={t("settings.deleteExport")}
                     checked={draft.deleteExportAfterWriteBack}
                     onChange={(event) => void update({ deleteExportAfterWriteBack: event.target.checked })}
                   />

@@ -74,7 +74,14 @@ describe("state predicates", () => {
   });
 
   it("cancels from anywhere the workflow is not over", () => {
-    for (const state of ["created", "waiting_for_ui", "previewing", "ready", "rendering"] as SessionState[]) {
+    for (const state of [
+      "created",
+      "waiting_for_ui",
+      "previewing",
+      "ready",
+      "rendering",
+      "error",
+    ] as SessionState[]) {
       expect(allowed(state, "canceled")).toBe(true);
     }
     expect(allowed("imported", "canceled")).toBe(false);
@@ -246,9 +253,14 @@ describe("session store", () => {
 
 describe("naming", () => {
   it("tags the default output with the strength", () => {
-    expect(defaultOutput("/tmp/export/IMG_7317.tif", 0.8)).toBe("/tmp/export/IMG_7317_ColorFM_80.tif");
-    expect(defaultOutput("/tmp/export/IMG_7317.tiff", 1)).toBe("/tmp/export/IMG_7317_ColorFM_100.tif");
-    expect(defaultOutput("relative.tif", 0)).toBe("relative_ColorFM_00.tif");
+    expect(defaultOutput("/tmp/export/IMG_7317.tif", 0.8, "/lib/results")).toBe(
+      "/lib/results/IMG_7317_ColorFM_80.tif",
+    );
+    expect(defaultOutput("/tmp/export/IMG_7317.tiff", 1, "/lib/results")).toBe(
+      "/lib/results/IMG_7317_ColorFM_100.tif",
+    );
+    expect(defaultOutput("x.tif", 1.8, "results")).toBe("results/x_ColorFM_180.tif");
+    expect(defaultOutput("relative.tif", 0, ".")).toBe("relative_ColorFM_00.tif");
   });
 
   it("produces sortable ids with a prefix", () => {

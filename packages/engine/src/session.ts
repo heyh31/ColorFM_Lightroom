@@ -14,7 +14,7 @@
 
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 
 import { EngineError, type WireError } from "./errors.js";
 import type { Job } from "./jobs.js";
@@ -72,18 +72,22 @@ export interface Session {
   reference_path?: string;
   strength: number;
   preview_job_id?: string;
+  /** Published together with the result JPEG, never when a preview starts. */
+  preview_completed_job_id?: string;
   render_job_id?: string;
   preview_before_path?: string;
   preview_after_path?: string;
   /** Engine-rendered thumbnail of the reference, for the window to display. */
   preview_style_path?: string;
   /**
-   * True once the render job finished; `state` stays `rendering` until the user
-   * explicitly returns to Lightroom.
+   * True once the render job finished. The desktop app still needs to post
+   * ready-to-import before the plug-in may update the catalogue.
    */
   render_done: boolean;
   result_path?: string;
   output_path?: string;
+  /** The plug-in destination survives a failed custom-folder override. */
+  original_output_path?: string | null;
   /** Human-readable remark that is not an error, e.g. a recovery notice. */
   notice?: string;
   error?: WireError;
@@ -146,7 +150,7 @@ const TRANSITIONS: Record<SessionState, readonly SessionState[]> = {
  */
 export function allowed(from: SessionState, to: SessionState): boolean {
   // Cancelling is always possible until the workflow is over.
-  if (to === "canceled") return isActive(from);
+  if (to === "canceled") return isVisible(from);
   return TRANSITIONS[from].includes(to);
 }
 
@@ -213,7 +217,7 @@ export class SessionStore {
   }
 
   /**
-   * Newest first. `activeOnly` hides imported, cancelled and errored sessions,
+   * Newest first. `activeOnly` hides imported and cancelled sessions,
    * which is what the desktop app asks for on launch.
    */
   list(activeOnly: boolean): Session[] {
@@ -279,6 +283,8 @@ export class SessionStore {
 
     const current = this.sessions[index];
     const isPreview = current.preview_job_id === job.id;
+    // A late worker reply must never revive a cancelled or completed session.
+    if (current.state !== (isPreview ? "previewing" : "rendering") || current.render_done) return;
     const candidate: Session = { ...current };
 
     if (job.state === "done" && isPreview) {
@@ -289,6 +295,7 @@ export class SessionStore {
         candidate.preview_before_path = stringField(job, "content_path");
       }
       candidate.preview_after_path = stringField(job, "result_path");
+      candidate.preview_completed_job_id = job.id;
       const stylePath = stringField(job, "style_path");
       if (stylePath !== undefined) candidate.preview_style_path = stylePath;
       delete candidate.error;
@@ -296,12 +303,13 @@ export class SessionStore {
       transition(candidate, "ready");
     } else if (job.state === "done") {
       candidate.result_path = stringField(job, "out");
+      candidate.output_path = candidate.result_path;
       candidate.render_done = true;
       delete candidate.error;
       const notice = stringField(job, "notice");
       if (notice === undefined) delete candidate.notice;
       else candidate.notice = notice;
-      // Stays `rendering`: the user still has to return to Lightroom.
+      // Retain the result for a retry if the desktop hand-off is interrupted.
       candidate.state = "rendering";
       candidate.updated_at = nowSecs();
     } else if (job.state === "canceled") {
@@ -317,36 +325,6 @@ export class SessionStore {
 
     this.persist(candidate);
     this.sessions[index] = candidate;
-  }
-
-  /**
-   * Completes a preview from a terminal job record: the same operation as
-   * {@link settleJob}, exposed as an idempotent read-side repair.
-   */
-  finishPreview(sessionId: string, job: Job): Session {
-    const index = this.sessions.findIndex(
-      (session) => session.id === sessionId && session.preview_job_id === job.id,
-    );
-    if (index < 0) throw EngineError.internal("preview session disappeared");
-
-    const current = this.sessions[index];
-    if (current.state !== "previewing") return { ...current };
-
-    const candidate: Session = { ...current };
-    if (candidate.preview_before_path === undefined) {
-      candidate.preview_before_path = stringField(job, "content_path");
-    }
-    candidate.preview_after_path = stringField(job, "result_path");
-    const stylePath = stringField(job, "style_path");
-    if (stylePath !== undefined) candidate.preview_style_path = stylePath;
-    candidate.state = "ready";
-    delete candidate.error;
-    delete candidate.notice;
-    candidate.updated_at = nowSecs();
-
-    this.persist(candidate);
-    this.sessions[index] = candidate;
-    return { ...candidate };
   }
 
   private persist(session: Session): void {
@@ -380,6 +358,11 @@ function stringField(job: Job, field: string): string | undefined {
  * stopped can never finish. Downgrade it to a state the user can act on.
  */
 export function recover(session: Session): void {
+  // Records created before completion IDs existed can still be rendered.
+  // An interrupted/failed preview may instead be showing a previous image.
+  if (session.preview_after_path && (session.state === "ready" || session.state === "rendering")) {
+    session.preview_completed_job_id ??= session.preview_job_id;
+  }
   if (session.state === "previewing") {
     session.state = "waiting_for_reference";
     delete session.preview_job_id;
@@ -425,8 +408,9 @@ export function reconcile(context: SessionContext, id: string): Session | undefi
   const job = jobId ? context.jobs.get(jobId) : undefined;
   if (job) {
     try {
-      if (job.state === "done") context.sessions.finishPreview(session.id, job);
-      else if (job.state === "error" || job.state === "canceled") context.sessions.settleJob(job);
+      if (job.state === "done" || job.state === "error" || job.state === "canceled") {
+        context.sessions.settleJob(job);
+      }
     } catch (error) {
       console.error(`warning: cannot reconcile session ${session.id}: ${(error as Error).message}`);
     }
@@ -434,13 +418,12 @@ export function reconcile(context: SessionContext, id: string): Session | undefi
   return context.sessions.get(id);
 }
 
-/** Default result path: next to the exported TIFF, tagged with the strength. */
-export function defaultOutput(content: string, strength: number): string {
+/** Fallback for a read-only source folder. Never write into the scratch directory. */
+export function defaultOutput(content: string, strength: number, dir: string): string {
   const name = basename(content);
   const dot = name.lastIndexOf(".");
   const stem = dot > 0 ? name.slice(0, dot) : name;
-  const dir = dirname(content) || ".";
-  const pct = Math.round(Math.min(1, Math.max(0, strength)) * 100);
+  const pct = Math.round(clamp(strength, MAX_STRENGTH) * 100);
   return join(dir, `${stem}_ColorFM_${String(pct).padStart(2, "0")}.tif`);
 }
 

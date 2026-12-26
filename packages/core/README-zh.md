@@ -61,6 +61,7 @@ const thumb = await thumbnailAny("reference.jpg", INPUT_SIZE);  // 解码是异�
 |---|---|
 | `bake(params, grid, strength?)` | LUT 的每个网格节点，Amount 已折进去 |
 | `applyInPlace(table, pixels)` | 一块像素 |
+| `assertDistinctFiles(src, dst)` | 两条路径指向同一文件时拒绝写入，包括符号链接和硬链接 |
 | `runRows(src, dst, blockRows, rows, cancel, fn)` | 文件里的一段行 |
 | `applyLutToRows(src, dst, rows, table, cancel)` | 同上，表已经烘好 |
 | `transform` / `transformWithCancel` | 整个文件，顺序处理 |

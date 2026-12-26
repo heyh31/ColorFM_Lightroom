@@ -35,6 +35,7 @@ node packages/engine/dist/main.js serve \
 | GET | `/v1/jobs/{id}` | 状态、进度、结果、错误 |
 | POST | `/v1/jobs/{id}/cancel` | 置取消标志，按 strip 轮询 |
 | GET | `/v1/lightroom/history` | 胶片条条目，指向已持久化的 1280 px 预览 |
+| DELETE | `/v1/lightroom/history/{id}` | 删除记录，保留成片 |
 | GET/POST | `/v1/lightroom/sessions` | 列表（`?active=1`）/ 新建 |
 | GET | `/v1/lightroom/sessions/{id}` | 单个会话 |
 | POST | `…/claim` | 某个窗口接管该会话 |
@@ -63,9 +64,14 @@ node packages/engine/dist/main.js serve \
 
 ~/Documents/ColorFM-LR/                       # COLORFM_LIBRARY
   tasks/<id>/          # params.bin（1248 个 f32）、content-256.png、*-1280.jpg、task.json
-  cache/previews/<id>/ # 没有参数缓存任务的预览
+  cache/previews/<id>/ # 按会话或任务存放的预览
+  results/             # 原片目录不可写且未指定其他输出路径时的成片
   history/<id>/        # 导入时留下的缩略图快照
 ```
+
+读取历史不会删除文件。清理只处理已登记的临时 TIFF，保留未登记文件、其他会话仍在使用的文件和成片，包括旧版本保存到临时目录中的成片。
+
+写回时引擎先在目标文件夹内完成渲染。遇到同名文件会依次追加 `_2`、`_3` 等编号。客户端应读取完成后的 `session.result_path` 或渲染任务的 `result.out` 获取实际路径。
 
 ## 会话状态机
 
@@ -74,7 +80,10 @@ created → waiting_for_ui → waiting_for_reference → previewing → ready
         → rendering → ready_to_import → imported
 ```
 
-`canceled` 是终态，任何活跃状态都能到。`error` 可以回到 `previewing` 或 `rendering`
+创建会话时，Lightroom 将原片信息放在 `source` 内。引擎也接受旧客户端的顶层字段。
+预览开始时更新 `preview_job_id`。只有成功后才同时更新 `preview_completed_job_id` 与 `preview_after_path`。预览失败时，重新预览成功后才能写回。
+
+`canceled` 是终态，可从任何未结束的状态进入，包括 `error`。`error` 可以回到 `previewing` 或 `rendering`
 （写回失败可以原地重试）。非法转移返回 `E_STATE_CONFLICT`，message 里带 `from → to`。
 
 进程停止时正在跑任务的会话，会在加载时修复：`previewing` 退回到 `waiting_for_reference`，
@@ -123,8 +132,7 @@ HTTP 线程                   任务 worker           band worker
 `COLORFM_WORKERS` 限制扇出（默认 `核数 - 1`，最多 8）。需要重新编码的源改用顺序写入器流式处理，
 所以只留在任务 worker 上。
 
-取消是一个 `SharedArrayBuffer` 标志，worker 每处理一个 strip 查一次；这也意味着取消后
-目标文件可能是写了一半的，由调用方删除。某个带失败会停掉它的兄弟。
+取消任务时，worker 会检查 `SharedArrayBuffer` 标志。某个分带失败会停止同一任务的其他分带。引擎在失败或取消时清理临时输出。
 
 ## 命令
 

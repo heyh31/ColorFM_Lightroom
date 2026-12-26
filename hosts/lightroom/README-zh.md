@@ -9,17 +9,22 @@ Lightroom Classic 侧的 Lua 插件（`colorfm.lrplugin`）。它负责三件事
 
 ```
 选中照片
+  └─ 连接本地引擎，必要时启动桌面应用
   └─ 导出 16-bit sRGB 未压缩 TIFF
        → ~/Documents/ColorFM-LR/lightroom/export-<YYYYmmdd-HHMMSS>/<原文件名>.tif
-  └─ POST /v1/lightroom/sessions（带 contentPath、referencePath、outputPath…）
+  └─ POST /v1/lightroom/sessions（带 content_path、source、可选的 output_path）
   └─ 把桌面窗口提到前台 → 窗口 claim 这个会话
-  └─ 轮询会话状态，直到 ready_to_import / error / canceled
+  └─ 在桌面端确认调色后，应用生成 TIFF 并自动请求 Lightroom 导入
+  └─ 轮询到 ready_to_import 或 canceled，遇到 error 时等待重试，超时后取消会话
   └─ 会话 ready_to_import 后：
        把结果 TIFF 加入目录，叠在原片下方（同一文件夹内才能堆叠）
        POST …/imported，引擎记一条历史快照
 ```
 
-结果路径默认在原片同目录：`<原文件名去扩展名>_ColorFM.tif`。
+默认在原片目录生成 `<原文件名去扩展名>_ColorFM.tif`。遇到重名会追加编号。
+如果插件检测到原片目录不可写，引擎会将结果保存到 `~/Documents/ColorFM-LR/results/`。
+导入成功后可以继续在 Lightroom 中工作。支持短时提示的版本会显示成片文件名。
+如果 TIFF 已生成但没有自动导入，请回到 ColorFM-LR 重试导入。
 
 ## 菜单
 
@@ -47,7 +52,7 @@ Lightroom Classic 侧的 Lua 插件（`colorfm.lrplugin`）。它负责三件事
 |---|---|
 | `Info.lua` | 插件元数据、两套菜单（标题是 ZString）、运行时版本声明 |
 | `Strings.lua` | 所有对话框与进度条文案，按 `LrLocalization.currentLanguage()` 选英/中 |
-| `Session.lua` | 主流程：导出 → 建会话 → 等待 → 导入结果 |
+| `Session.lua` | 连接引擎 → 导出 → 建会话 → 等待 → 导入结果 |
 | `Exporter.lua` | 固定的导出设置（16-bit、sRGB、无压缩、不锐化、不继承预设） |
 | `EngineClient.lua` | 引擎发现（读 `engine.json`）、HTTP、`LrPrefs`、启动桌面应用 |
 | `Menu*.lua` | 四个菜单命令入口 |

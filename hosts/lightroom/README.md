@@ -10,17 +10,24 @@ hands over, and imports. It **touches no pixels** — all color work lives in th
 
 ```
 photo selected
+  └─ connect to the engine, launching the desktop app if necessary
   └─ export as 16-bit sRGB, uncompressed TIFF
        → ~/Documents/ColorFM-LR/lightroom/export-<YYYYmmdd-HHMMSS>/<original name>.tif
-  └─ POST /v1/lightroom/sessions (contentPath, referencePath, outputPath, …)
+  └─ POST /v1/lightroom/sessions (content_path, source, optional output_path)
   └─ bring the desktop window forward → the window claims the session
-  └─ poll the session until ready_to_import / error / canceled
+  └─ after confirmation the window renders the TIFF and requests import automatically
+  └─ poll until ready_to_import or canceled, waiting for retries on error
   └─ once ready_to_import:
-       add the result TIFF to the catalogue, stacked below the original
+       add the TIFF to the catalogue and stack it only within the same folder
        POST …/imported so the engine records a history snapshot
 ```
 
 The result lands next to the original as `<stem>_ColorFM.tif` by default.
+The engine adds a number to avoid collisions. If the plug-in detects a read-only
+source folder, the result goes in `~/Documents/ColorFM-LR/results/`.
+After import you can keep working in Lightroom. Supported versions briefly
+display the filename. If a saved TIFF has yet to import, return to ColorFM-LR
+to retry the hand-off.
 
 ## Menus
 

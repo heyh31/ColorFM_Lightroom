@@ -68,6 +68,7 @@ for the per-stage breakdown and how the hot loop is written.
 |---|---|
 | `bake(params, grid, strength?)` | every grid node of the LUT, with the Amount folded in |
 | `applyInPlace(table, pixels)` | one block of pixels |
+| `assertDistinctFiles(src, dst)` | reject paths to the same file, including symlinks and hard links |
 | `runRows(src, dst, blockRows, rows, cancel, fn)` | one band of rows of a file |
 | `applyLutToRows(src, dst, rows, table, cancel)` | the same, LUT already baked |
 | `transform` / `transformWithCancel` | the whole file, sequentially |

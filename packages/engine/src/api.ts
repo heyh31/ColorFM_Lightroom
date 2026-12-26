@@ -11,14 +11,14 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
 
 import { preview as previewImage, encodeJpeg } from "@colorfm/core";
 
 import { EngineError, statusFor, asEngineError } from "./errors.js";
-import { sweepExports } from "./exports.js";
+import { removeExports } from "./exports.js";
 import {
   PREVIEW_JPEG_QUALITY,
   PREVIEW_MAX_EDGE,
@@ -320,16 +320,14 @@ function serializeJob(job: {
 // Lightroom sessions
 // ---------------------------------------------------------------------------
 
-interface NewSessionRequest {
+interface NewSessionRequest extends SourceInfo {
+  /** Lua nests the source fields. Older HTTP clients sent them at top level. */
+  source?: SourceInfo;
   content_path?: string;
   /** Where the result should be written; normally next to the original photo. */
   output_path?: string;
   label?: string;
   strength?: number;
-  catalog_path?: string;
-  photo_uuid?: string;
-  photo_name?: string;
-  raw_path?: string;
 }
 
 interface PreviewRequest {
@@ -367,12 +365,11 @@ async function createSession(app: App, response: ServerResponse, bytes: Uint8Arr
   }
 
   const label = body.label ?? basename(rawContent) ?? "ColorFM export";
-  const source: SourceInfo = {
-    ...(body.catalog_path ? { catalog_path: body.catalog_path } : {}),
-    ...(body.photo_uuid ? { photo_uuid: body.photo_uuid } : {}),
-    ...(body.photo_name ? { photo_name: body.photo_name } : {}),
-    ...(body.raw_path ? { raw_path: body.raw_path } : {}),
-  };
+  const source: SourceInfo = {};
+  for (const key of ["catalog_path", "photo_uuid", "photo_name", "raw_path"] as const) {
+    const value = body.source?.[key] ?? body[key];
+    if (typeof value === "string" && value.length > 0) source[key] = value;
+  }
   const hasSource = Object.keys(source).length > 0;
 
   const sessionId = newId();
@@ -384,6 +381,7 @@ async function createSession(app: App, response: ServerResponse, bytes: Uint8Arr
     hasSource ? source : undefined,
   );
   const outputPath = (body.output_path ?? "").trim();
+  session.original_output_path = outputPath || null;
   if (outputPath.length > 0) session.output_path = outputPath;
 
   // The content panel must be useful before the user picks a reference, so its
@@ -483,13 +481,18 @@ async function sessionPreview(
     delete target.notice;
   });
 
-  spawnWithId(app, jobId, {
-    kind: "preview",
-    content: updated.content_path,
-    style: reference,
-    strength,
-    max_edge: 1280,
-  });
+  spawnWithId(
+    app,
+    jobId,
+    {
+      kind: "preview",
+      content: updated.content_path,
+      style: reference,
+      strength,
+      max_edge: PREVIEW_MAX_EDGE,
+    },
+    id,
+  );
 
   accepted(response, { session: sessionValue(updated) });
 }
@@ -508,8 +511,26 @@ async function sessionConfirm(
     fail(response, EngineError.badRequest("session has no reference image yet"), 400);
     return;
   }
+  if (
+    (session.state !== "ready" && session.state !== "error") ||
+    !session.preview_completed_job_id ||
+    session.preview_completed_job_id !== session.preview_job_id
+  ) {
+    throw EngineError.stateConflict("a completed preview is required before writing back");
+  }
   const strength = clampStrength(body.strength ?? session.strength);
-  const out = body.out ?? session.output_path ?? defaultOutput(session.content_path, strength);
+  let out =
+    body.out ??
+    (session.original_output_path === undefined ? session.output_path : session.original_output_path);
+  if (!out) {
+    const dir = join(app.store.root, "results");
+    try {
+      mkdirSync(dir, { recursive: true });
+    } catch (error) {
+      throw EngineError.io(`cannot create results folder: ${(error as Error).message}`, error);
+    }
+    out = defaultOutput(session.content_path, strength, dir);
+  }
 
   const jobId = app.nextJobId();
   const updated = app.sessions.transition(id, "rendering", (target) => {
@@ -535,9 +556,8 @@ async function sessionConfirm(
 }
 
 /**
- * Called when the user clicks "back to Lightroom and import". Only then may the
- * plug-in touch the catalogue, so the window is never pulled out from under a
- * user who is still comparing.
+ * The desktop app sends this after a successful render or a manual retry.
+ * A finished TIFF by itself never authorizes a catalogue change.
  */
 function sessionReadyToImport(app: App, response: ServerResponse, id: string): void {
   const session = loadSession(app, id);
@@ -549,9 +569,7 @@ function sessionReadyToImport(app: App, response: ServerResponse, id: string): v
     delete target.notice;
   });
   // Snapshot as soon as a result exists, not only once the plug-in reports the
-  // import: the filmstrip should be stable even when a session is never imported,
-  // and the previews it would otherwise borrow are shared with the parameter
-  // cache, which a later run of the same content+reference pair overwrites.
+  // import. A session may never receive the import acknowledgement.
   try {
     app.history.record(updated);
   } catch (error) {
@@ -575,9 +593,6 @@ function sessionImported(app: App, response: ServerResponse, id: string): void {
 
 /** Only sessions that produced a result appear here; a previewed-only session is not history. */
 function history(app: App, response: ServerResponse): void {
-  // The filmstrip is refreshed whenever the window opens or an import lands, so
-  // this is also the natural moment to clear exports that lost their session.
-  sweepExports(app);
   const sessions = app.sessions.list(false);
   ok(response, { entries: app.history.collect(sessions) });
 }
@@ -595,18 +610,11 @@ function deleteHistory(app: App, response: ServerResponse, id: string): void {
   const entry = app.history.collect(app.sessions.list(false)).find((candidate) => candidate.id === id);
   if (!entry) throw EngineError.notFound(`no such history entry: ${id}`);
 
-  const removed: string[] = [];
-  if (app.history.remove(id)) removed.push(`history/${id}`);
-
   const session = app.sessions.get(id);
+  const removed = session ? removeExports(app, [session]) : [];
+  if (app.history.remove(id)) removed.push(`history/${id}`);
   if (session) {
-    // The 16-bit export is scratch the engine asked for; once the session is
-    // gone nothing reads it again. It only ever lives inside the library.
-    const scratch = session.content_path;
-    if (scratch && insideLibrary(app, scratch)) {
-      rmSync(scratch, { force: true });
-      removed.push(scratch);
-    }
+    if (session.preview_completed_job_id) app.store.discardResultPreview(session.preview_completed_job_id);
     app.sessions.remove(id);
     removed.push(`sessions/${id}.json`);
   }
@@ -616,13 +624,6 @@ function deleteHistory(app: App, response: ServerResponse, id: string): void {
     removed,
     ...(entry.result_path ? { kept: [entry.result_path] } : {}),
   });
-}
-
-/** True when `path` sits under `<library>/lightroom`, the only tree we delete from. */
-function insideLibrary(app: App, path: string): boolean {
-  const root = join(app.store.root, "lightroom");
-  const relative = path.startsWith(root) ? path.slice(root.length) : undefined;
-  return relative !== undefined && !relative.startsWith("..");
 }
 
 function sessionCancel(app: App, response: ServerResponse, id: string): void {
@@ -636,6 +637,9 @@ function sessionCancel(app: App, response: ServerResponse, id: string): void {
   }
 
   const updated = app.sessions.transition(id, "canceled");
+  if (session.state !== "rendering" && session.state !== "previewing") {
+    removeExports(app, [updated]);
+  }
   ok(response, { session: sessionValue(updated) });
 }
 

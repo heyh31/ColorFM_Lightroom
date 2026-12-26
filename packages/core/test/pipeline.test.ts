@@ -5,7 +5,7 @@
  * and is only used as an accuracy check, so the LUT must stay close to it.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
@@ -102,6 +102,26 @@ describe("direct pipeline", () => {
   const dir = scratch("direct");
   const source = join(dir, "src.tiff");
   makeTiff(source, { width: 32, height: 24, kind: "wide" });
+
+  it("keeps the TIFF directory following a short final block intact", () => {
+    const input = join(dir, "trailing-ifd.tiff");
+    const output = join(dir, "trailing-ifd-out.tiff");
+    makeTiff(input, { width: 8, height: 65, rowsPerStrip: 65, kind: "wide" });
+
+    // Point the header at a copy of the directory immediately after the pixels.
+    // The tag values already use absolute file offsets.
+    const bytes = readFileSync(input);
+    const start = bytes.readUInt32LE(4);
+    const end = start + 2 + 12 * bytes.readUInt16LE(start) + 4;
+    const directory = bytes.subarray(start, end);
+    bytes.writeUInt32LE(bytes.length, 4);
+    writeFileSync(input, Buffer.concat([bytes, directory]));
+
+    const info = applyDirectWithCancelStrength(input, output, params, 1, NEVER_CANCELED);
+    expect(info.metadataPreserved).toBe(true);
+    expect(readFileSync(output).subarray(bytes.length)).toEqual(directory);
+    expect(editableLayout(output)).toEqual({ width: 8, height: 65 });
+  });
 
   it("stays close to the LUT it bakes from", () => {
     const lut = join(dir, "lut.tiff");

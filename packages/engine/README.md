@@ -38,6 +38,7 @@ cannot set headers.
 | GET | `/v1/jobs/{id}` | State, progress, result, error |
 | POST | `/v1/jobs/{id}/cancel` | Set the cancel flag, polled per strip |
 | GET | `/v1/lightroom/history` | Filmstrip entries, pointing at persisted 1280 px previews |
+| DELETE | `/v1/lightroom/history/{id}` | Remove a history entry and keep its rendered TIFF |
 | GET/POST | `/v1/lightroom/sessions` | List (`?active=1`) / create |
 | GET | `/v1/lightroom/sessions/{id}` | One session |
 | POST | `…/claim` | A window takes ownership |
@@ -67,9 +68,18 @@ Every response is the same envelope:
 
 ~/Documents/ColorFM-LR/                       # COLORFM_LIBRARY
   tasks/<id>/          # params.bin (1248 f32), content-256.png, *-1280.jpg, task.json
-  cache/previews/<id>/ # previews for jobs without a parameter-cache task
+  cache/previews/<id>/ # session and job previews
+  results/             # fallback for a read-only original folder
   history/<id>/        # thumbnail snapshot taken at import time
 ```
+
+Reading history never deletes files. Cleanup only removes registered temporary TIFFs.
+It preserves unregistered exports, files another session still needs and finished
+results, including older results saved inside the temporary directory.
+
+The engine stages renders in the destination folder. A name collision adds
+`_2`, `_3` and so on. Read the final path from `session.result_path` or the
+completed render job's `result.out`.
 
 ## Session state machine
 
@@ -78,7 +88,12 @@ created → waiting_for_ui → waiting_for_reference → previewing → ready
         → rendering → ready_to_import → imported
 ```
 
-`canceled` is terminal, and reachable from any active state. `error` can go back
+Lightroom sends catalogue fields inside `source`. Legacy top-level fields are
+also accepted. The engine sets `preview_job_id` on submission, then publishes
+`preview_completed_job_id` and `preview_after_path` together on success. A
+failed preview must be retried before write-back.
+
+`canceled` is terminal and reachable from any unfinished state, including `error`. `error` can go back
 to `previewing` or `rendering` (a failed write-back can be retried in place).
 An illegal move returns `E_STATE_CONFLICT` with `from → to` in the message.
 
@@ -136,9 +151,8 @@ pixels come out identical to a single-threaded pass, which
 that needs a re-encode is streamed by a sequential writer instead, so it stays on
 the job worker alone.
 
-Cancellation is a `SharedArrayBuffer` flag the workers poll once per strip, which
-also means a cancelled job leaves a partially written destination that the caller
-deletes. A band that fails stops its siblings.
+Workers check a shared cancellation flag. A failed band stops its siblings.
+The engine removes staged TIFFs when a render fails or is cancelled.
 
 ## Commands
 

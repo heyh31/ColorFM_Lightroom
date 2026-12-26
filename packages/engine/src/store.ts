@@ -21,7 +21,15 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import { savePng16 } from "@colorfm/core";
@@ -154,6 +162,18 @@ export class Store {
       return path;
     } catch (error) {
       throw EngineError.io((error as Error).message, error);
+    }
+  }
+
+  /** A job ID is the only accepted key, never a path supplied by a client. */
+  discardResultPreview(jobId: string): void {
+    if (!/^j_[a-zA-Z0-9_]+$/.test(jobId)) return;
+    const dir = join(this.root, "cache", "previews", jobId);
+    try {
+      unlinkSync(join(dir, "result.jpg"));
+      rmdirSync(dir);
+    } catch {
+      // Older sessions stored their previews in the shared task cache.
     }
   }
 

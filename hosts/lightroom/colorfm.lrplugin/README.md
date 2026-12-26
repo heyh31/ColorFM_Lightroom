@@ -75,16 +75,25 @@ Production installs copy it from the app bundle on first launch.
 ## The workflow
 
 ```text
-1. 选中一张照片，执行「ColorFM：处理当前照片…」
-2. 插件导出 16-bit sRGB TIFF 到 ~/Documents/ColorFM-LR/lightroom/export-<时间戳>/
-3. 插件查找引擎；没有就启动桌面应用（应用启动后写入 engine.json）
-4. 插件 POST /v1/lightroom/sessions
-5. 桌面应用轮询到该会话并接管：选择参考图 → 预览 → 调强度 → 写回
-6. 用户点「回到 Lightroom 并导入」→ 会话进入 ready_to_import
-7. 插件导入结果并堆叠在原片下方，写入插件元数据，会话进入 imported
+1. Select a photo and run Process Current Photo.
+2. The plug-in connects to the engine, launching the desktop app if necessary.
+3. It exports a 16-bit sRGB TIFF to ~/Documents/ColorFM-LR/lightroom/export-<timestamp>/.
+4. It creates a session with POST /v1/lightroom/sessions.
+5. Choose a reference, preview, adjust strength and confirm in the desktop app.
+6. The app renders the TIFF and requests import automatically, setting ready_to_import.
+7. The plug-in imports the result and reports imported. It attempts stacking only within the original folder.
 ```
 
-Lightroom 在等待期间显示可取消的进度面板；取消会同时取消引擎侧的会话。
+Lightroom keeps waiting while you retry a failed preview or write-back. Canceling
+from the progress panel or timing out after about 30 minutes requests cancellation
+of the engine session.
+If the TIFF is saved but import has yet to start, retry the import in ColorFM-LR.
+Older versions of the desktop app require a second click on Back to Lightroom
+& Import. The plug-in uses `render_done` for progress and waits for
+`ready_to_import` before writing to the catalogue.
+
+Lightroom versions with `LrDialogs.showBezel` briefly show the filename after
+import. You can keep working without dismissing a dialog or leaving Lightroom.
 
 ### Engine discovery
 
@@ -132,16 +141,15 @@ only honoured on hosts that provide it; the path is probed before use.
 scalar fields from documents this engine produced, and writes JSON with explicit
 escaping. A full parser would be more code to audit, not more capability.
 
-## What cannot be tested outside Lightroom
+## Tests
 
-The Lua side has no test runner: Lightroom is the interpreter, and it is not
-scriptable from a shell. Verification therefore has two layers:
-
-- the **contract** is exercised against a real engine by
-  `packages/engine/test/host-contract.test.ts`, which replays the same requests in
-  the same order and parses the replies with this plug-in's own JSON scanner;
-- the **plug-in glue** (export settings, `addPhoto`, stacking, progress scope)
-  is exercised by the test menus, and by one manual run of the real flow.
+- `packages/engine/test/host-contract.test.ts` replays the plug-in's HTTP
+  requests against a real engine and checks the fields its JSON scanner reads.
+- With Lua or texlua installed, `scripts/test/lightroom-handoff.test.ts` runs
+  `Session.lua` and `EngineClient.lua` against a simulated SDK. It checks automatic
+  and manual import, cancellation, import failure and acknowledgement retries.
+- Use Lightroom's test menus and a real run to verify export settings,
+  stacking and progress notifications.
 
 ## Verified locally
 
@@ -158,8 +166,8 @@ With the packaged `.app`:
 - export → `POST /v1/lightroom/sessions` → the window claims the session →
   preview → confirm → `ready_to_import`, the result written beside the original.
 
-Not covered automatically: the import that follows `ready_to_import` in the same
-run. The test menus cover the same `addPhoto` calls, not the hand-off around them.
+The full hand-off from automatic return to a real catalogue write still needs
+verification inside Lightroom.
 
 ## Notes
 
@@ -168,20 +176,21 @@ run. The test menus cover the same `addPhoto` calls, not the hand-off around the
   output must not leak into the engine.
 - **The result is written next to the original photo**, as
   `<stem>_ColorFM.tif` (e.g. `IMG_5399.CR3` → `IMG_5399_ColorFM.tif`), and the
-  path is fixed when the session is created (`output_path`). Two reasons:
+  plug-in suggests this path when creating the session (`output_path`). The engine
+  adds a number on collision and reports the actual file in `result_path`.
   Lightroom's stacking is folder-scoped (`stackInFolder*` in the SDK), so a
   result in another folder cannot be stacked under the original; and a sibling
   file keeps the original's capture context instead of sorting to the end of a
-  capture-time view. When the folder is not writable the engine falls back to
-  the export directory — the photo is then imported normally, without stacking.
+  capture-time view. If the plug-in detects a read-only folder, the engine uses
+  `~/Documents/ColorFM-LR/results/` and the plug-in imports without stacking.
 - **Metadata is preserved**: for uncompressed sources (what this plug-in
   exports) the engine copies the file and only replaces the pixel bytes, so
   EXIF / IPTC / XMP / ICC survive — including `DateTimeOriginal`, which is what
   places the result next to the original in a capture-time sort. Compressed or
   tiled sources fall back to a re-encode and lose those tags; the render result
   reports `metadata_preserved` so this is visible instead of silent.
-- `~/Documents/ColorFM-LR/lightroom/` is a cache. Exported base TIFFs can be
-  deleted once the session is imported.
+- The desktop app can remove temporary TIFFs after write-back. Use its cleanup
+  command because `~/Documents/ColorFM-LR/lightroom/` can also hold older results.
 - Import is idempotent: the result path is looked up in the catalogue first, so
   a retry after a later failure never creates a duplicate photo. Stacking below
   the original is attempted first and degrades to a plain import when the

@@ -7,7 +7,7 @@
  * the window offers to continue a session whose content file is gone.
  */
 
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -47,14 +47,14 @@ describe("sweepExports", () => {
     expect(existsSync(join(temp.library, "lightroom/export-1"))).toBe(false);
   });
 
-  it("removes an export with no session record at all", () => {
+  it("preserves an export awaiting registration even when the engine starts", () => {
     const temp = tempApp("sweep-orphan");
     cleanups.push(temp.cleanup);
 
     const orphan = exportFile(temp.library, "export-4", "IMG_0004.tif");
-    const swept = sweepExports(temp.app);
-    expect(swept.removed).toEqual([orphan]);
-    expect(existsSync(orphan)).toBe(false);
+    const swept = sweepExports(temp.app, { staleSecs: 1800 });
+    expect(swept.removed).toEqual([]);
+    expect(existsSync(orphan)).toBe(true);
   });
 
   it("keeps what a live session still needs", () => {
@@ -117,7 +117,7 @@ describe("sweepExports", () => {
     expect(temp.app.sessions.get("s_zombie")?.state).toBe("canceled");
   });
 
-  it("drops a stale errored session, which cannot be cancelled or retried", () => {
+  it("cancels stale errors without losing their session record", () => {
     const temp = tempApp("sweep-stale-error");
     cleanups.push(temp.cleanup);
 
@@ -134,7 +134,7 @@ describe("sweepExports", () => {
 
     const swept = sweepExports(temp.app, { staleSecs: 30 * 60 });
     expect(swept.cancelled).toEqual(["s_dead"]);
-    expect(temp.app.sessions.get("s_dead")).toBeUndefined();
+    expect(temp.app.sessions.get("s_dead")?.state).toBe("canceled");
   });
 
   it("leaves a recent session alone even with a staleness rule", () => {
@@ -147,6 +147,55 @@ describe("sweepExports", () => {
     const swept = sweepExports(temp.app, { staleSecs: 30 * 60 });
     expect(swept.removed).toEqual([]);
     expect(temp.app.sessions.get("s_fresh")?.state).not.toBe("canceled");
+  });
+
+  it("never removes legacy results or unknown siblings from an export directory", () => {
+    const temp = tempApp("sweep-legacy");
+    cleanups.push(temp.cleanup);
+    const scratch = exportFile(temp.library, "export-10", "img.tif");
+    const result = exportFile(temp.library, "export-10", "img_ColorFM_85.tif");
+    const unknown = exportFile(temp.library, "export-10", "other.tif");
+    const finished = newSession("s_legacy", scratch, "img", 0.85, undefined);
+    finished.render_done = true;
+    finished.result_path = result;
+    finished.state = "imported";
+    temp.app.sessions.create(finished);
+    const canceled = newSession("s_other", result, "img", 1, undefined);
+    canceled.state = "canceled";
+    temp.app.sessions.create(canceled);
+    expect(sweepExports(temp.app).removed).toEqual([]);
+    expect(existsSync(result)).toBe(true);
+    expect(existsSync(unknown)).toBe(true);
+  });
+
+  it("skips aliased results, references, links and paths outside the export tree", () => {
+    const temp = tempApp("sweep-paths");
+    cleanups.push(temp.cleanup);
+    const known = exportFile(temp.library, "export-11", "base.tif");
+    const alias = exportFile(temp.library, "export-11", "alias.tif");
+    const outside = join(temp.root, "photo.tif");
+    linkSync(alias, outside);
+    const ref = exportFile(temp.library, "export-11", "ref.tif");
+    const owner = newSession("s_keep", known, "base", 1, undefined);
+    owner.result_path = outside;
+    owner.reference_path = ref;
+    temp.app.sessions.create(owner);
+    const link = join(temp.library, "lightroom/export-11/link.tif");
+    symlinkSync(known, link);
+    const sibling = join(temp.library, "lightroom-backup/export-1");
+    mkdirSync(sibling, { recursive: true });
+    const other = join(sibling, "img.tiff");
+    writeFileSync(other, "user data");
+    const symdir = join(temp.library, "lightroom/export-linked");
+    symlinkSync(sibling, symdir);
+    const paths = [alias, ref, link, other, join(symdir, "img.tiff")];
+    paths.forEach((path, i) => {
+      const session = newSession(`s_dead_${i}`, path, "base", 1, undefined);
+      session.state = "canceled";
+      temp.app.sessions.create(session);
+    });
+    expect(sweepExports(temp.app).removed).toEqual([]);
+    for (const path of paths) expect(existsSync(path)).toBe(true);
   });
 
   it("leaves the rest of the library alone", () => {

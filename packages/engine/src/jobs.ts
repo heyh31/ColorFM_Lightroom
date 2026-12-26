@@ -9,12 +9,20 @@
 import { readFileSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 
-import { INPUT_SIZE, paramsFromSlice, paramsIntoBuffer, type Params, type Thumb } from "@colorfm/core";
+import {
+  assertDistinctFiles,
+  INPUT_SIZE,
+  paramsFromSlice,
+  paramsIntoBuffer,
+  type Params,
+  type Thumb,
+} from "@colorfm/core";
 
 import { planRenderBands, renderWorkerCount } from "./bands.js";
 import type { JobRequest } from "./worker.js";
 import { EngineError, type WireError } from "./errors.js";
 import type { App } from "./state.js";
+import { writeRender } from "./output.js";
 import { settle } from "./session.js";
 import { thumbKey } from "./store.js";
 import type { FlatTable, WorkerMessage, WorkerTask } from "./worker.js";
@@ -71,7 +79,7 @@ export function spawn(app: App, request: CreateJob): string {
  * id first, write it into the session, and only then start the work — a fast
  * job must not finish before its session knows what to wait for.
  */
-export function spawnWithId(app: App, id: string, request: CreateJob): string {
+export function spawnWithId(app: App, id: string, request: CreateJob, sessionId?: string): string {
   const cancelBuffer = new SharedArrayBuffer(4);
   const cancel = new Int32Array(cancelBuffer);
   const job: Job = {
@@ -84,7 +92,7 @@ export function spawnWithId(app: App, id: string, request: CreateJob): string {
   };
   app.jobs.set(id, job);
 
-  void runJob(app, id, request, cancel, cancelBuffer).catch((error: unknown) => {
+  void runJob(app, id, request, cancel, cancelBuffer, sessionId).catch((error: unknown) => {
     console.error(`warning: job ${id} crashed: ${(error as Error).message}`);
   });
   return id;
@@ -102,6 +110,7 @@ async function runJob(
   request: CreateJob,
   cancel: Int32Array,
   cancelBuffer: SharedArrayBuffer,
+  sessionId?: string,
 ): Promise<void> {
   update(app, id, (job) => {
     job.state = "running";
@@ -121,7 +130,7 @@ async function runJob(
         result = await runBakeLut(app, request, cancelBuffer, isCanceled);
         break;
       case "preview":
-        result = await runPreview(app, id, request, cancelBuffer, isCanceled);
+        result = await runPreview(app, id, request, cancelBuffer, isCanceled, sessionId);
         break;
       default:
         throw EngineError.badRequest(`unknown kind: ${request.kind}`);
@@ -152,7 +161,13 @@ async function runJob(
 
   // A Lightroom session may be blocked on this job; moving that state machine
   // forward is the engine's job, not the caller's.
+  const previous = sessionId ? app.sessions.get(sessionId)?.preview_completed_job_id : undefined;
   settle(app, id);
+  // Retire only the superseded, job-scoped JPEG after the new session record
+  // is durable. Other sessions can use the same parameters independently.
+  if (sessionId && previous && app.sessions.get(sessionId)?.preview_completed_job_id === id) {
+    app.store.discardResultPreview(previous);
+  }
 }
 
 /**
@@ -190,8 +205,9 @@ async function runRender(
 ): Promise<unknown> {
   const content = request.content;
   if (!content) throw EngineError.badRequest("content is required");
-  const out = request.out;
-  if (!out) throw EngineError.badRequest("out is required");
+  const requested = request.out;
+  if (!requested) throw EngineError.badRequest("out is required");
+  assertDistinctFiles(content, requested);
   if (isCanceled()) throw EngineError.canceled();
 
   const resolved = await resolveThumbsAndParams(app, id, request, cancelBuffer);
@@ -204,21 +220,26 @@ async function runRender(
   // main thread; the worker only executes the bands it is given.
   const workers = request.direct ? 1 : renderWorkerCount();
   const plan = workers > 1 ? planRenderBands(content, workers) : undefined;
-  const { result, table } = await runWorker(
-    id,
-    app,
-    {
-      kind: "render",
-      src: content,
-      dst: out,
-      params: toFloat32(resolved.params),
-      grid,
-      strength,
-      direct: request.direct ?? false,
-      ...(offered ? { table: offered } : {}),
-      ...(plan ? { plan } : {}),
-    },
-    cancelBuffer,
+  const {
+    out,
+    value: { result, table },
+  } = await writeRender(requested, isCanceled, (dst) =>
+    runWorker(
+      id,
+      app,
+      {
+        kind: "render",
+        src: content,
+        dst,
+        params: toFloat32(resolved.params),
+        grid,
+        strength,
+        direct: request.direct ?? false,
+        ...(offered ? { table: offered } : {}),
+        ...(plan ? { plan } : {}),
+      },
+      cancelBuffer,
+    ),
   );
   rememberTable(key, table);
   const info = result as { width: number; height: number; metadataPreserved: boolean };
@@ -275,6 +296,7 @@ async function runPreview(
   request: CreateJob,
   cancelBuffer: SharedArrayBuffer,
   isCanceled: () => boolean,
+  sessionId?: string,
 ): Promise<unknown> {
   const content = request.content;
   if (!content) throw EngineError.badRequest("content is required");
@@ -314,11 +336,15 @@ async function runPreview(
     styleHeight?: number;
   };
 
-  // Previews belong to the parameter-cache task when there is one; otherwise
-  // they go to the job-scoped cache. Pixels never travel in the HTTP body.
+  // A later preview may supersede this one while the worker is running.
+  if (isCanceled() || (sessionId && app.sessions.get(sessionId)?.preview_job_id !== id)) {
+    throw EngineError.canceled();
+  }
   const entry = resolved.taskId ? app.store.findById(resolved.taskId) : undefined;
   const contentPath = app.store.savePreview(entry, id, `content-${maxEdge}.jpg`, preview.contentJpeg);
-  const resultPath = app.store.savePreview(entry, id, `result-${maxEdge}.jpg`, preview.resultJpeg);
+  const resultPath = sessionId
+    ? app.store.savePreview(undefined, id, "result.jpg", preview.resultJpeg)
+    : app.store.savePreview(entry, id, `result-${maxEdge}.jpg`, preview.resultJpeg);
   const stylePath =
     preview.styleJpeg === undefined
       ? undefined

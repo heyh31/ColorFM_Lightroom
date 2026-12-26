@@ -17,6 +17,7 @@ use serde::Serialize;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager, RunEvent, State};
 
+mod exports;
 mod settings;
 
 struct EngineProcess(Mutex<Option<Child>>);
@@ -250,8 +251,22 @@ fn health_ok(info: &EngineInfo) -> bool {
     status == 200 && body.contains("\"lightroom-sessions\"") && body.contains("\"history\"")
 }
 
-/// Sessions that still need a window or an import. The engine must outlive
-/// these (v0.md §4, point 5).
+/// Lightroom can still be polling a failed session while the user retries.
+/// The filtered array includes those sessions. The idle watchdog's separate
+/// active count deliberately excludes them so abandoned errors can expire.
+fn visible_session_count(body: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            let data = &value["data"];
+            data["sessions"]
+                .as_array()
+                .map(|sessions| sessions.len() as u64)
+                .or_else(|| data["active"].as_u64())
+        })
+        .unwrap_or(0)
+}
+
 fn active_sessions(info: &EngineInfo) -> u64 {
     let Some((status, body)) = http_get(info, "/v1/lightroom/sessions?active=1") else {
         return 0;
@@ -259,10 +274,7 @@ fn active_sessions(info: &EngineInfo) -> u64 {
     if status != 200 {
         return 0;
     }
-    serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|value| value["data"]["active"].as_u64())
-        .unwrap_or(0)
+    visible_session_count(&body)
 }
 
 fn stop(pid: u32) {
@@ -446,14 +458,26 @@ fn load_settings() -> settings::Settings {
     settings::load(&home_dir())
 }
 
+fn apply_appearance(app: &tauri::AppHandle, appearance: &settings::Appearance) {
+    app.set_theme(match appearance {
+        settings::Appearance::Auto => None,
+        settings::Appearance::Light => Some(tauri::Theme::Light),
+        settings::Appearance::Dark => Some(tauri::Theme::Dark),
+    });
+}
+
 #[tauri::command]
-fn save_settings(value: settings::Settings) -> Result<settings::Settings, String> {
+fn save_settings(
+    app: tauri::AppHandle,
+    value: settings::Settings,
+) -> Result<settings::Settings, String> {
     let home = home_dir();
     let mut next = value;
     // The webview knows nothing about the window geometry recorded here, so a
     // preference change must not wipe it.
     next.window = settings::load(&home).window;
     settings::save(&home, &next)?;
+    apply_appearance(&app, &next.appearance);
     Ok(settings::load(&home))
 }
 
@@ -480,179 +504,25 @@ end try"#;
     Ok(if path.is_empty() { None } else { Some(path) })
 }
 
-/// Deletes one base TIFF the engine exported for Lightroom.
-///
-/// Only files inside `<library>/lightroom/` are eligible: this command is
-/// reachable from the webview, and a wrong path here would eat a photo.
+/// The webview nominates one file. Session records decide if it can be removed.
 #[tauri::command]
 fn delete_exported_file(path: String) -> Result<(), String> {
-    let root = library_dir().join("lightroom");
-    let candidate = PathBuf::from(&path);
-    if !candidate.starts_with(&root) {
-        return Err("refusing to delete a file outside the ColorFM-LR workspace".into());
+    let home = home_dir();
+    if settings::load(&home).delete_export_after_write_back {
+        exports::clean(
+            &home,
+            &library_dir().join("lightroom"),
+            exports::Mode::Automatic(Some(Path::new(&path))),
+        )
+        .map_err(|err| err.to_string())?;
     }
-    match std::fs::remove_file(&candidate) {
-        Ok(()) => {
-            // The export folder holds exactly one TIFF; drop it too so a run of
-            // imports does not leave a wall of empty directories behind.
-            if let Some(parent) = candidate.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
-            Ok(())
-        }
-        // Already gone is the desired end state.
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.to_string()),
-    }
+    Ok(())
 }
 
-/// Reads every session record the engine keeps (one JSON file per session).
-fn session_records(home: &Path) -> Vec<serde_json::Value> {
-    let dir = home.join("lightroom").join("sessions");
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| std::fs::read(entry.path()).ok())
-        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .collect()
-}
-
-fn text_field(session: &serde_json::Value, key: &str) -> Option<PathBuf> {
-    session
-        .get(key)
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
-/// A session is finished once its result file is on disk. Until then its 16-bit
-/// export is the only way to re-render it, so it must be kept.
-fn is_finished(session: &serde_json::Value) -> bool {
-    session
-        .get("render_done")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
-        && text_field(session, "result_path").is_some_and(|path| path.is_file())
-}
-
-/// Export files some session still needs.
-///
-/// A path counts as needed while *any* unfinished session refers to it: two
-/// sessions can share one export (same photo, a second run), and deleting it
-/// because the first one finished would break the other's preview.
-fn content_paths_in_use(home: &Path) -> Vec<PathBuf> {
-    session_records(home)
-        .iter()
-        .filter(|session| !is_finished(session))
-        .filter_map(|session| text_field(session, "content_path"))
-        .collect()
-}
-
-/// True when `dir` holds something in `needed` (a file or a folder inside it).
-fn holds_needed_file(dir: &Path, needed: &[PathBuf]) -> bool {
-    needed.iter().any(|path| path.starts_with(dir))
-}
-
-/// Deletes the base TIFF of every session whose result is already on disk.
-///
-/// The window deletes it the moment it sees a finished write-back, but that
-/// only covers sessions it was watching. Someone who renders, quits, and comes
-/// back the next day would otherwise keep every ~190 MB export forever, so the
-/// same rule is applied once at launch.
-///
-/// Two guards keep this boring: the file must sit under `<library>/lightroom/`,
-/// and the result it was made for must still exist — losing the source because
-/// a result went missing would be the worst possible outcome.
-fn prune_written_back_exports(home: &Path, root: &Path) {
-    let needed = content_paths_in_use(home);
-    for session in session_records(home) {
-        if !is_finished(&session) {
-            continue;
-        }
-        let Some(content) = text_field(&session, "content_path") else {
-            continue;
-        };
-        if !content.starts_with(root) || needed.contains(&content) {
-            continue;
-        }
-        if std::fs::remove_file(&content).is_ok() {
-            if let Some(parent) = content.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct CleanupReport {
-    removed: u32,
-    freed: u64,
-    /// Export folders left alone because a session still needs them.
-    skipped: u32,
-}
-
-fn directory_size(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| {
-            let path = entry.path();
-            if path.is_dir() {
-                directory_size(&path)
-            } else {
-                entry.metadata().map(|meta| meta.len()).unwrap_or(0)
-            }
-        })
-        .sum()
-}
-
-/// Removes `lightroom/export-*` folders the plug-in left behind.
-///
-/// Folders still referenced by a live session are skipped: the window can be
-/// mid-preview, and its source TIFF lives in exactly one of them.
 #[tauri::command]
-fn cleanup_exports() -> Result<CleanupReport, String> {
-    let root = library_dir().join("lightroom");
-    let mut report = CleanupReport {
-        removed: 0,
-        freed: 0,
-        skipped: 0,
-    };
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return Ok(report);
-    };
-
-    let needed = content_paths_in_use(&home_dir());
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_export = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.starts_with("export-"))
-            .unwrap_or(false);
-        if !is_dir(&path) || !is_export {
-            continue;
-        }
-        if holds_needed_file(&path, &needed) {
-            report.skipped += 1;
-            continue;
-        }
-        let size = directory_size(&path);
-        if std::fs::remove_dir_all(&path).is_ok() {
-            report.removed += 1;
-            report.freed += size;
-        }
-    }
-    Ok(report)
-}
-
-fn is_dir(path: &Path) -> bool {
-    path.is_dir()
+fn cleanup_exports() -> Result<exports::CleanupReport, String> {
+    exports::clean(&home_dir(), &library_dir().join("lightroom"), exports::Mode::Manual)
+        .map_err(|err| err.to_string())
 }
 
 /// The macOS menu. Only `Settings…` is ours; everything else is a system role,
@@ -714,14 +584,22 @@ fn main() {
             // window opens, so a fresh install works after one Lightroom restart.
             ensure_lightroom_plugin();
             let home = home_dir();
-            if settings::load(&home).delete_export_after_write_back {
+            let preferences = settings::load(&home);
+            apply_appearance(app.handle(), &preferences.appearance);
+            if preferences.delete_export_after_write_back {
                 // Before the window opens: renders that finished while the app
                 // was closed never got their export cleaned up.
-                prune_written_back_exports(&home, &library_dir().join("lightroom"));
+                if let Err(err) = exports::clean(
+                    &home,
+                    &library_dir().join("lightroom"),
+                    exports::Mode::Automatic(None),
+                ) {
+                    eprintln!("colorfm: skipped export cleanup: {err}");
+                }
             }
             if let Some(window) = app.get_webview_window("main") {
                 // Reopen at the size the user left it.
-                if let Some(state) = settings::load(&home).window {
+                if let Some(state) = preferences.window {
                     let _ = window.set_size(tauri::LogicalSize::new(
                         f64::from(state.width),
                         f64::from(state.height),
@@ -806,6 +684,14 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn keeps_engine_for_a_retryable_error_until_lightroom_stops_polling() {
+        let failed = r#"{"data":{"active":0,"sessions":[{"state":"error"}]}}"#;
+        assert_eq!(visible_session_count(failed), 1);
+        assert_eq!(visible_session_count(r#"{"data":{"active":0,"sessions":[]}}"#), 0);
+        assert_eq!(visible_session_count(r#"{"data":{"active":1}}"#), 1);
+    }
+
     /// The shell must find both halves of the engine it is expected to start:
     /// the compiled JavaScript and a Node to run it with.
     #[test]
@@ -825,103 +711,5 @@ mod tests {
             }
             None => panic!("engine not found; run `npm run build` at the repository root"),
         }
-    }
-
-    /// Creates a fake home with the given sessions, plus the files they refer
-    /// to; returns (home, library root).
-    fn fixture(tag: &str, rows: &[(&str, bool, &str, Option<&str>)]) -> (PathBuf, PathBuf) {
-        let home = std::env::temp_dir().join(format!("colorfm-{tag}-{}", std::process::id()));
-        let sessions = home.join("lightroom").join("sessions");
-        std::fs::create_dir_all(&sessions).unwrap();
-        let root = home.join("lightroom");
-
-        for (index, (state, render_done, content, result)) in rows.iter().enumerate() {
-            let content = home.join("lightroom").join(content);
-            std::fs::create_dir_all(content.parent().unwrap()).unwrap();
-            std::fs::write(&content, b"pixels").unwrap();
-            if let Some(result) = result {
-                let result = home.join("results").join(result);
-                std::fs::create_dir_all(result.parent().unwrap()).unwrap();
-                std::fs::write(&result, b"graded").unwrap();
-            }
-            let body = serde_json::json!({
-                "state": state,
-                "render_done": render_done,
-                "content_path": content,
-                "result_path": result.map(|name| home.join("results").join(name)),
-            });
-            std::fs::write(sessions.join(format!("{index}.json")), body.to_string()).unwrap();
-        }
-        (home, root)
-    }
-
-    /// A live session's export survives the cleaner; a finished one does not.
-    #[test]
-    fn cleanup_keeps_exports_of_live_sessions() {
-        let (home, _) = fixture(
-            "clean",
-            &[
-                ("previewing", false, "export-live/IMG_1.tif", None),
-                ("imported", true, "export-done/IMG_2.tif", Some("IMG_2_ColorFM.tif")),
-                (
-                    "ready_to_import",
-                    true,
-                    "export-rendered/IMG_3.tif",
-                    Some("IMG_3_ColorFM.tif"),
-                ),
-            ],
-        );
-
-        let needed = content_paths_in_use(&home);
-        assert_eq!(needed.len(), 1);
-        assert!(needed[0].ends_with("export-live/IMG_1.tif"));
-        assert!(holds_needed_file(&home.join("lightroom/export-live"), &needed));
-        assert!(!holds_needed_file(&home.join("lightroom/export-done"), &needed));
-        assert!(!holds_needed_file(&home.join("lightroom/export-rendered"), &needed));
-
-        std::fs::remove_dir_all(&home).ok();
-    }
-
-    /// The launch sweep removes exports whose result is on disk.
-    #[test]
-    fn prune_removes_written_back_exports() {
-        let (home, root) = fixture(
-            "prune",
-            &[
-                ("ready_to_import", true, "export-done/IMG_2.tif", Some("IMG_2_ColorFM.tif")),
-                ("previewing", false, "export-live/IMG_4.tif", None),
-            ],
-        );
-
-        prune_written_back_exports(&home, &root);
-
-        assert!(!home.join("lightroom/export-done/IMG_2.tif").exists());
-        assert!(home.join("lightroom/export-live/IMG_4.tif").exists());
-
-        std::fs::remove_dir_all(&home).ok();
-    }
-
-    /// Two sessions can share one export; finishing one must not delete the
-    /// file the other is still previewing from.
-    #[test]
-    fn prune_keeps_an_export_another_session_still_uses() {
-        let (home, root) = fixture(
-            "shared",
-            &[
-                (
-                    "ready_to_import",
-                    true,
-                    "export-shared/IMG_5.tif",
-                    Some("IMG_5_ColorFM.tif"),
-                ),
-                ("previewing", false, "export-shared/IMG_5.tif", None),
-            ],
-        );
-
-        prune_written_back_exports(&home, &root);
-
-        assert!(home.join("lightroom/export-shared/IMG_5.tif").exists());
-
-        std::fs::remove_dir_all(&home).ok();
     }
 }

@@ -41,12 +41,13 @@ export type Session = {
   reference_path?: string;
   strength: number;
   preview_job_id?: string;
+  preview_completed_job_id?: string;
   render_job_id?: string;
   preview_before_path?: string;
   preview_after_path?: string;
   /** Engine-rendered thumbnail of the reference (the original is out of scope). */
   preview_style_path?: string;
-  /** The render job finished, but the user has not returned to Lightroom yet. */
+  /** The TIFF exists. The hand-off state tracks catalogue import separately. */
   render_done: boolean;
   result_path?: string;
   output_path?: string;
@@ -179,6 +180,10 @@ export class Engine {
   }
 
   // --- generic jobs -------------------------------------------------------
+
+  async health(): Promise<{ model_loaded: boolean; model: string }> {
+    return this.request("GET", "/v1/health");
+  }
 
   async createJob(body: Record<string, unknown>): Promise<string> {
     const data = await this.request<{ job_id: string }>("POST", "/v1/jobs", body);

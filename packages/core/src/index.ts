@@ -49,6 +49,7 @@ export {
 // --- TIFF batch primitives -------------------------------------------------
 export {
   DEFAULT_BLOCK_ROWS,
+  assertDistinctFiles,
   editableLayout,
   prepareCopy,
   runRows,

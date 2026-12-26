@@ -126,3 +126,22 @@ export function TrashIcon({ size = 15, className }: IconProps) {
     </svg>
   );
 }
+
+export function ZoomIcon({ zoomed }: { zoomed: boolean }) {
+  return (
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden {...base}>
+      <circle cx="10" cy="10" r="7" />
+      <path d="m15.5 15.5 5 5M7 10h6" />
+      {!zoomed && <path d="M10 7v6" />}
+    </svg>
+  );
+}
+
+export function FilmIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden {...base}>
+      <rect x="2.5" y="4" width="19" height="16" rx="2.5" />
+      <path d="M3 14h18m-13 0v6m8-6v6" />
+    </svg>
+  );
+}

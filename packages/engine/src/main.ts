@@ -115,10 +115,8 @@ async function main(): Promise<void> {
   const token = randomToken();
   const app = new App(token, args.model, store, sessions, history);
 
-  // Exports left behind by sessions nobody finished. Cheap (a handful of
-  // directories) and it is the only moment we know no session is mid-flight.
-  // Startup is the one moment nothing can be mid-flight: anything still open
-  // after half an hour was abandoned, and the plug-in has stopped waiting too.
+  // Only retire registered, abandoned exports. An older Lightroom plug-in
+  // may already be exporting a new TIFF while this process starts.
   const swept = sweepExports(app, { staleSecs: 30 * 60 });
   if (swept.removed.length > 0) {
     console.error(

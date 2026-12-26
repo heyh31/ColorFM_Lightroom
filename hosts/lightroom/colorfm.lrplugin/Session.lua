@@ -10,7 +10,6 @@ local LrErrors = import "LrErrors"
 local LrFileUtils = import "LrFileUtils"
 local LrPathUtils = import "LrPathUtils"
 local LrProgressScope = import "LrProgressScope"
-local LrShell = import "LrShell"
 local LrTasks = import "LrTasks"
 
 local EngineClient = require "EngineClient"
@@ -35,7 +34,10 @@ local STATE_KEYS = {
     error = "state_error",
 }
 
-function Session.stateText(state)
+function Session.stateText(state, renderDone)
+    if state == "rendering" and renderDone then
+        return Strings.t("state_rendered")
+    end
     local key = STATE_KEYS[state]
     return key and Strings.t(key) or tostring(state)
 end
@@ -61,6 +63,17 @@ local function targetPhoto()
     return catalog, photo
 end
 
+local function stopWorkflow(info, sessionId, timedOut)
+    local state, message = EngineClient.cancel(info, sessionId)
+    if state ~= "canceled" then
+        return "error", nil, Strings.t("cancel_failed", tostring(message or state))
+    end
+    if timedOut then
+        return "timeout", nil, Strings.t("timeout")
+    end
+    return "canceled"
+end
+
 --- Polls the engine until the user is done in the Tauri window.
 --- Counts polls instead of reading the clock: `os.time` is not guaranteed to be
 --- in Lightroom's sandbox, and a poll counter cannot fail.
@@ -68,8 +81,7 @@ end
 local function waitForWorkflow(info, sessionId, scope)
     for _ = 1, WAIT_POLLS do
         if scope and scope:isCanceled() then
-            EngineClient.cancel(info, sessionId)
-            return "canceled", nil, Strings.t("canceled_in_lr")
+            return stopWorkflow(info, sessionId, false)
         end
 
         local snapshot, snapshotError = EngineClient.getSession(info, sessionId)
@@ -77,8 +89,16 @@ local function waitForWorkflow(info, sessionId, scope)
             return "error", nil, snapshotError
         end
 
+        -- The desktop app normally signals ready_to_import automatically.
+        -- A finished render alone is not permission to import: older windows
+        -- wait for a second click and a failed hand-off can be retried.
         if scope then
-            scope:setCaption(Strings.t("status_caption", Session.stateText(snapshot.state)))
+            local rendered = snapshot.renderDone
+            if rendered == nil then
+                rendered = snapshot.resultPath ~= nil
+            end
+            local status = Session.stateText(snapshot.state, rendered)
+            scope:setCaption(Strings.t("status_caption", status))
         end
 
         if snapshot.state == "ready_to_import" then
@@ -87,17 +107,16 @@ local function waitForWorkflow(info, sessionId, scope)
         if snapshot.state == "imported" then
             return "imported", snapshot.resultPath, nil
         end
-        if snapshot.state == "error" then
-            return "error", nil, snapshot.errorCode or Strings.t("engine_error")
-        end
+        -- An error is retryable in the desktop window. Keep this Lightroom
+        -- task alive so a corrected preview or write-back can still import.
         if snapshot.state == "canceled" then
-            return "canceled", nil, Strings.t("session_canceled")
+            return "canceled"
         end
 
         LrTasks.sleep(POLL_SECONDS)
     end
 
-    return "timeout", nil, Strings.t("timeout")
+    return stopWorkflow(info, sessionId, true)
 end
 
 --- Adds the result as a new catalogue photo, stacked below the original.
@@ -110,13 +129,15 @@ end
 --- a missing declaration aborts the import with
 --- `Attempt to access property "x" that's not declared in Info.lua`.
 --- Provenance lives in the engine's session record instead (v0.md §11).
-local function importResult(info, sessionId, resultPath, originalPhoto)
+local function importResult(resultPath, originalPhoto)
     if not resultPath then
         return nil, Strings.t("no_result_path")
     end
 
     local catalog = LrApplication.activeCatalog()
-    local imported
+    local originalPath = originalPhoto and originalPhoto:getRawMetadata("path")
+    local sameFolder = originalPath and LrPathUtils.parent(originalPath) == LrPathUtils.parent(resultPath)
+    local imported, stacked
 
     catalog:withWriteAccessDo(
         Strings.t("import_title"),
@@ -125,11 +146,11 @@ local function importResult(info, sessionId, resultPath, originalPhoto)
             if existing then
                 imported = existing
             else
-                -- Prefer stacking below the original; fall back to a plain add
-                -- when the original is no longer resolvable (moved photo,
-                -- resumed session from another catalogue).
-                if originalPhoto then
+                -- Lightroom only permits stacks within the same folder. A
+                -- custom destination or a read-only original needs a plain add.
+                if sameFolder then
                     imported = catalog:addPhoto(resultPath, originalPhoto, "below")
+                    stacked = imported ~= nil
                 end
                 if not imported then
                     imported = catalog:addPhoto(resultPath)
@@ -143,8 +164,7 @@ local function importResult(info, sessionId, resultPath, originalPhoto)
         return nil, Strings.t("import_failed", tostring(resultPath))
     end
 
-    EngineClient.markImported(info, sessionId)
-    return imported
+    return imported, nil, stacked
 end
 
 --- Picks the result path next to the original photo.
@@ -155,7 +175,7 @@ end
 ---   * a file in that folder shares the original's capture context, so it does
 ---     not end up at the end of a capture-time sort.
 --- Returns nil when the folder is not writable, in which case the engine falls
---- back to writing beside the exported base TIFF.
+--- back to its persistent results directory.
 local function resultPathNextToSource(sourcePath, photoName)
     if not sourcePath or sourcePath == "" then
         return nil
@@ -185,17 +205,23 @@ function Session.processCurrentPhoto()
     local sourcePath = photo:getRawMetadata("path")
     local photoName = photo:getFormattedMetadata("fileName")
 
-    local exportScope = LrProgressScope { title = Strings.t("export_scope") }
-    local exported, exportError = Exporter.exportBase(photo, exportScope)
-    exportScope:done()
-
-    if not exported then
-        reportFailure(exportError)
-    end
-
+    -- Let startup housekeeping finish before Lightroom creates a new export
+    -- that has no session record yet.
     local info, connectError = EngineClient.connect()
     if not info then
         reportFailure(connectError)
+    end
+
+    local exportScope = LrProgressScope { title = Strings.t("export_scope") }
+    local exported, exportError = Exporter.exportBase(photo, exportScope)
+    local exportCanceled = exportScope:isCanceled()
+    exportScope:done()
+
+    if exportCanceled then
+        return
+    end
+    if not exported then
+        reportFailure(exportError)
     end
 
     local sessionId, createError = EngineClient.createSession(info, {
@@ -220,30 +246,31 @@ function Session.processCurrentPhoto()
     local state, resultPath, waitMessage = waitForWorkflow(info, sessionId, scope)
     scope:done()
 
-    if state == "imported" then
-        LrDialogs.message("ColorFM", Strings.t("already_imported"), "info")
+    if state == "canceled" or state == "imported" then
         return
     end
     if state ~= "ready_to_import" then
         reportFailure(waitMessage or state)
     end
 
-    local imported, importError = importResult(
-        info,
-        sessionId,
-        resultPath,
-        photo
-    )
+    local imported, importError, stacked = importResult(resultPath, photo)
     if not imported then
         reportFailure(importError)
     end
 
-    LrDialogs.message(
-        Strings.t("done_title"),
-        Strings.t("done_body", tostring(resultPath)),
-        "info"
-    )
-    LrShell.revealInShell(resultPath)
+    -- The catalog write has succeeded. Retrying its acknowledgement must
+    -- never call addPhoto again or tell the user to process the photo twice.
+    local acknowledged = EngineClient.markImported(info, sessionId)
+    if acknowledged ~= "imported" then
+        acknowledged = EngineClient.markImported(info, sessionId)
+    end
+    if type(LrDialogs.showBezel) == "function" then
+        local key = stacked and "done_stacked" or "done_plain"
+        if acknowledged ~= "imported" then
+            key = "done_unsynced"
+        end
+        LrDialogs.showBezel(Strings.t(key, LrPathUtils.leafName(resultPath)))
+    end
 end
 
 --- File > Plug-in Extras > ColorFM：检查引擎状态

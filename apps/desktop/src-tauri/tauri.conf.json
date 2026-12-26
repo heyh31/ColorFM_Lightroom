@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.colorfm.lr",
   "build": {
-    "beforeDevCommand": "npm --prefix ../.. run build && node ../../scripts/check-port.mjs 1420 && npm run dev",
+    "beforeDevCommand": "npm --prefix ../.. run model:link && npm --prefix ../.. run build && node ../../scripts/check-port.mjs 1420 && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm --prefix ../.. run build && node ../../scripts/package-engine.mjs && npm run build",
+    "beforeBuildCommand": "npm --prefix ../.. run model:link && npm --prefix ../.. run build && node ../../scripts/package-engine.mjs && npm run build",
     "frontendDist": "../dist"
   },
   "app": {

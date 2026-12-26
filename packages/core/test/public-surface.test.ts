@@ -27,6 +27,7 @@ const SURFACE = [
   "applyLutToRows",
   "applyLutWithCancel",
   "applyLutWithCancelStrength",
+  "assertDistinctFiles",
   "bake",
   "createLut",
   "cube",

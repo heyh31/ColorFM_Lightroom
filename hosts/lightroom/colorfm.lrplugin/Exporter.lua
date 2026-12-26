@@ -51,10 +51,18 @@ end
 --- Returns { path = "...", directory = "..." } or nil plus a message.
 function Exporter.exportBase(photo, progressScope)
     local name = photo:getFormattedMetadata("fileName") or "photo"
-    local directory = LrPathUtils.child(
+    local base = LrPathUtils.child(
         Exporter.workRoot(),
         "export-" .. os.date("%Y%m%d-%H%M%S")
     )
+    -- Two commands can start in the same second. Never reuse another
+    -- session's export directory, even for a second run on the same photo.
+    local directory = base
+    local suffix = 1
+    while LrFileUtils.exists(directory) do
+        directory = base .. "-" .. tostring(suffix)
+        suffix = suffix + 1
+    end
 
     local created, createError = ensureDirectory(directory)
     if not created then

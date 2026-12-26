@@ -14,8 +14,11 @@ HTTP API.
 ```
 src/                      # frontend (React + TypeScript)
   App.tsx                 # session polling, adopt/hand-back, settings context, ⌘,
-  Workspace.tsx           # three panels, zoom/pan, strength slider, filmstrip
-  SettingsSheet.tsx       # settings sheet (language / output / storage / about)
+  Workspace.tsx           # original, preview, reference and history
+  PhotoControls.tsx       # linked zoom button, hold Space, strength controls
+  ZoomableImage.tsx       # shared original/preview viewport, independent reference
+  lib/handoff.ts          # render, request import and activate Lightroom
+  SettingsSheet.tsx       # settings sheet (language / appearance / output / storage / about)
   icons.tsx               # inline SVG icons
   lib/engine.ts           # engine HTTP client and error-code translation
   lib/i18n.ts             # zh/en dictionaries (flat keys + {placeholders}); a missing key shows itself
@@ -42,7 +45,7 @@ Two channels only:
 | `pick_reference` / `pick_folder` | Native image / folder pickers |
 | `load_settings` / `save_settings` | Read and persist `settings.json` |
 | `data_dir` | Data directory for "Reveal in Finder" |
-| `cleanup_exports` | Remove `lightroom/export-*` folders still unreferenced |
+| `cleanup_exports` | Remove eligible registered TIFF exports and preserve results and unregistered files |
 | `delete_exported_file` | Delete a session's intermediate TIFF after write-back |
 | `reveal_in_finder` / `activate_lightroom` | Reveal a file, bring Lightroom forward |
 
@@ -51,6 +54,7 @@ Two channels only:
 Stored in `~/Library/Application Support/ColorFM-LR/settings.json`, applied immediately:
 
 - `language`: `auto` / `zh-Hans` / `en`
+- `appearance` defaults to `auto` (system) and also accepts `light` and `dark`.
 - `outputMode` + `outputFolder`: beside the original (default) or a fixed folder
 - `deleteExportAfterWriteBack`: defaults to `true`; deletes the 16-bit export once the result exists
 - `window`: last window size, restored on launch (fullscreen/maximised is not recorded)
@@ -84,20 +88,23 @@ The window looks for the engine in this order: `$COLORFM_ENGINE` (an executable)
 `~/.local/bin`. A process started by Finder inherits almost no `PATH`, which is why the
 list is explicit.
 
-**Packaging note**: the `.app` currently carries the window and the model; the engine runs as
-a Node script, so the target machine needs Node. A self-contained build would copy
-`packages/engine/dist`, `packages/core/dist` and the production dependencies into
-`Contents/Resources/engine/` next to a Node runtime (or a single-executable build). That is
-remaining work; it does not affect the one-command development flow.
+Development and production builds first check `models/colorfm_l.onnx`. If it
+is absent or its symlink is broken, point `COLORFM_MODEL` at a checkpoint or
+supply `models/colorfm_l.onnx.src`. Existing valid models are preserved.
 
-## Interaction rules
+The app bundles Node, the engine, production dependencies, model and Lightroom
+plug-in. It installs a missing plug-in on first launch. To update an existing
+installation, load the updated `colorfm.lrplugin` in Lightroom Plug-in Manager.
 
-- Images start at "fit"; double-click toggles fit ⇄ 1:1 (a badge shows the percentage); pinch
-  or ⌘+wheel zooms around the pointer; drag pans once zoomed.
-- Switching photos (new session or another history entry) resets the zoom.
-- After a successful write-back the strength slider and "replace reference" lock, because the
-  source TIFF is scratch at that point.
-- In the `error` state the write-back button stays enabled so a failed render can be retried.
+## Comparing and importing
+
+- In Lightroom Classic select a photo and choose File → Plug-in Extras → ColorFM-LR → Process Current Photo. When the original arrives, click the reference panel or drop an image on the window.
+- Switch between Three-up and Compare after the first preview. The original and preview zoom and pan together. The reference has its own view. Hold Space to see the original in the preview panel.
+- Double-click or use Zoom both to see the preview at 100%, then again to fit. Small previews already at 100% zoom to 200%. Pinch or ⌘+scroll zooms about the pointer. Changing photos resets the view.
+- Drag the slider or type 0–200%. Enter commits the edit, Escape discards it, and double-clicking the number restores 100%. Progress stays in the preview header. Rendering requires a fully loaded, current preview.
+- Render & Return to Lightroom writes the TIFF, requests import and brings Lightroom forward. Show in Finder is optional.
+- Failed renders can be retried. A finished TIFF can be handed off manually after an interruption. Retrying a failed activation only brings Lightroom forward. Reopening the app never automatically imports a restored render.
+- The filmstrip button toggles history. With an active session, windows 700 pixels tall or shorter start with the strip collapsed.
 
 ## Related
 

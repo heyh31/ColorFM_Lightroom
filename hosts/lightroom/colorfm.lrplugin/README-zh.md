@@ -70,15 +70,22 @@ ColorFM 管线在 Lightroom 这一半。它把选中的照片导出成 16-bit sR
 
 ```text
 1. 选中一张照片，执行「ColorFM：处理当前照片…」
-2. 插件导出 16-bit sRGB TIFF 到 ~/Documents/ColorFM-LR/lightroom/export-<时间戳>/
-3. 插件查找引擎；没有就启动桌面应用（应用启动后写入 engine.json）
+2. 插件连接本地引擎，必要时启动桌面应用（应用启动后写入 engine.json）
+3. 插件导出 16-bit sRGB TIFF 到 ~/Documents/ColorFM-LR/lightroom/export-<时间戳>/
 4. 插件 POST /v1/lightroom/sessions
-5. 桌面应用轮询到该会话并接管：选择参考图 → 预览 → 调强度 → 写回
-6. 用户点「回到 Lightroom 并导入」→ 会话进入 ready_to_import
-7. 插件导入结果并堆叠在原片下方，写入插件元数据，会话进入 imported
+5. 在桌面应用中选择参考图，预览并调整强度，确认后开始生成 TIFF
+6. 成片生成后，桌面应用自动请求导入，会话进入 ready_to_import
+7. 插件导入结果，位于同一文件夹时尝试堆叠在原片下方，会话进入 imported
 ```
 
-Lightroom 在等待期间显示可取消的进度面板；取消会同时取消引擎侧的会话。
+Lightroom 显示可取消的进度面板。预览或写回失败时可在桌面应用中重试。
+主动取消或等待超时（约 30 分钟）时，插件会请求引擎取消会话。
+如果进度显示 TIFF 已生成，但导入尚未开始，请回到 ColorFM-LR 重试导入。
+旧版桌面应用仍需手动点击「回到 Lightroom 并导入」。插件仅在收到
+`ready_to_import` 后写入目录，`render_done` 只影响进度提示。
+
+导入成功后，支持 `LrDialogs.showBezel` 的 Lightroom 版本会短暂显示成片文件名。
+可以直接继续选片，无需关闭对话框或从 Finder 切回。
 
 ### 引擎发现
 
@@ -121,13 +128,13 @@ Lightroom 的 Lua 沙盒里**没有** `os.getenv`，所以 `COLORFM_APP` 只在�
 `EngineClient.lua` 刻意不带 JSON 库。它只从本引擎产出的文档里读几个标量字段，写 JSON 时
 用显式转义。完整解析器意味着更多要审计的代码，而不是更多能力。
 
-## 在 Lightroom 之外测不到的部分
-
-Lua 侧没有测试框架：Lightroom 就是解释器，而它没法从 shell 里脚本化。因此验证分两层：
+## 测试
 
 - **契约**由 `packages/engine/test/host-contract.test.ts` 对着真实引擎跑，它按同样的顺序
   重放同样的请求，并用本插件自己的 JSON 扫描器解析回包；
-- **插件胶水**（导出设置、`addPhoto`、堆叠、进度作用域）由测试菜单和一次真实流程覆盖。
+- `scripts/test/lightroom-handoff.test.ts` 在检测到 Lua 或 texlua 时，用模拟 SDK 运行
+  `Session.lua` 和 `EngineClient.lua`。覆盖自动导入、旧版手动导入、取消、导入失败和回执重试。
+- 真实的导出设置、堆叠和进度提示仍需通过 Lightroom 测试菜单与完整流程检查。
 
 ## 本机已验证
 
@@ -144,23 +151,25 @@ Lightroom Classic 15.1，通过 SDK 探针与测试菜单：
 - 导出 → `POST /v1/lightroom/sessions` → 窗口接管会话 → 预览 → confirm →
   `ready_to_import`，结果写在原片旁边。
 
-没有自动覆盖的部分：`ready_to_import` 之后同一轮里的导入。测试菜单覆盖了同样的
-`addPhoto` 调用，但不含其前后的会话交接。
+同一轮操作从自动返回到真实目录写入的完整流程仍需在 Lightroom 内验证。
 
 ## 说明
 
 - 在 `colorfm-core` 的 ICC 边界还是占位实现之前，导出被强制为 16-bit sRGB，不缩放、
   不做输出锐化。用户自带的 HDR 或 8-bit 输出预设不能漏进引擎。
 - **结果写在原片旁边**，命名 `<stem>_ColorFM.tif`（例如 `IMG_5399.CR3` →
-  `IMG_5399_ColorFM.tif`），路径在创建会话时就固定下来（`output_path`）。两个原因：
+  `IMG_5399_ColorFM.tif`）。插件创建会话时提交建议路径（`output_path`），
+  引擎会在重名时追加编号，插件按实际路径（`result_path`）导入。
   Lightroom 的堆叠是按文件夹的（SDK 里的 `stackInFolder*`），所以放在别的文件夹里的结果
   无法堆到原片下面；而同目录文件会继承原片的拍摄上下文，不会在按拍摄时间排序时排到最后。
-  文件夹不可写时，引擎退回导出目录——照片会被正常导入，只是不堆叠。
+  插件检测到文件夹不可写时，引擎将成片保存到 `~/Documents/ColorFM-LR/results/`。
+  不同文件夹里的成片会正常导入，不参与堆叠。
 - **元数据被保留**：对未压缩的源（也就是本插件导出的），引擎复制文件、只替换像素字节，
   所以 EXIF / IPTC / XMP / ICC 都活着——包括 `DateTimeOriginal`，正是它让结果在按拍摄时间
   排序时挨着原片。压缩或 tiled 的源会退化成重新编码并丢失这些标签；渲染结果里会报告
   `metadata_preserved`，让这件事可见而不是悄悄发生。
-- `~/Documents/ColorFM-LR/lightroom/` 是缓存。会话导入之后，导出的基础 TIFF 可以删掉。
+- 写回成功后可清理导出的基础 TIFF。旧版成片可能也保存在
+  `~/Documents/ColorFM-LR/lightroom/`，请使用桌面应用的缓存清理功能。
 - 导入是幂等的：先在目录里查结果路径，所以后续失败后的重试不会产生重复照片。堆叠优先尝试
   放在原片下方，原片已无法解析时退化为普通导入。
 

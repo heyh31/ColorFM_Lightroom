@@ -21,9 +21,9 @@
  * those tags; {@link ImageInfo.metadataPreserved} reports which path ran.
  */
 
-import { closeSync, copyFileSync, openSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, copyFileSync, openSync, statSync, writeSync } from "node:fs";
 
-import { ColorfmError } from "../error.js";
+import { asColorfmError, ColorfmError } from "../error.js";
 import { quantizeU16, toUnit } from "../samples.js";
 import { Rgb16TiffWriter, TiffReader } from "./codec/tiff.js";
 
@@ -98,9 +98,7 @@ export function transformWithCancel(
 ): ImageInfo {
   if (!(stripRows > 0)) throw new RangeError("stripRows must be positive");
   if (cancel.canceled) throw ColorfmError.canceled();
-  if (sameFile(src, dst)) {
-    throw ColorfmError.unsupported("source and destination are the same file");
-  }
+  assertDistinctFiles(src, dst);
 
   const reader = TiffReader.open(src);
   try {
@@ -181,6 +179,7 @@ export function editableLayout(source: string): { width: number; height: number 
 
 /** Copies `src` over `dst` once, before any band is applied. */
 export function prepareCopy(src: string, dst: string, reader?: TiffReader): void {
+  assertDistinctFiles(src, dst);
   const source = reader ?? TiffReader.open(src);
   try {
     if (!stripLayout(source)) {
@@ -214,6 +213,7 @@ export function runRows(
   timings?: StageTimings,
 ): void {
   if (!(blockRows > 0)) throw new RangeError("blockRows must be positive");
+  assertDistinctFiles(src, dst);
   const reader = TiffReader.open(src);
   try {
     const layout = stripLayout(reader);
@@ -236,12 +236,17 @@ function copyFile(src: string, dst: string): void {
   copyFileSync(src, dst);
 }
 
-/** True when both paths resolve to the same existing file. */
-function sameFile(src: string, dst: string): boolean {
+/** Follow symlinks and compare file identities so hard links are covered too. */
+export function assertDistinctFiles(src: string, dst: string): void {
   try {
-    return realpathSync(src) === realpathSync(dst);
-  } catch {
-    return false;
+    const target = statSync(dst, { bigint: true, throwIfNoEntry: false });
+    if (!target) return;
+    const source = statSync(src, { bigint: true });
+    if (source.dev === target.dev && source.ino === target.ino) {
+      throw ColorfmError.unsupported("source and destination are the same file");
+    }
+  } catch (error) {
+    throw asColorfmError(error);
   }
 }
 
@@ -397,7 +402,8 @@ function replaceRows(
       transformFn(pixels);
 
       if (writeBuffer.length < count * 2) writeBuffer = Buffer.allocUnsafe(count * 2);
-      const buffer = writeBuffer;
+      // The last block may end immediately before the TIFF directory.
+      const buffer = writeBuffer.subarray(0, count * 2);
       if (littleEndian) {
         const out = new Uint16Array(buffer.buffer, buffer.byteOffset, count);
         for (let i = 0; i < count; i += 1) out[i] = quantizeU16(pixels[i]);

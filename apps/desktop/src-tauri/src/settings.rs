@@ -10,12 +10,23 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    Light,
+    Dark,
+    /// Follow the system, including when a newer build wrote an unknown mode.
+    #[serde(other)]
+    Auto,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     /// `"auto"`, `"zh-Hans"` or `"en"`. `auto` follows the system language and
     /// is resolved in the webview (it knows `navigator.language`).
     pub language: String,
+    pub appearance: Appearance,
     /// `"alongside"` writes `<photo folder>/<name>_ColorFM.tif`; `"folder"`
     /// writes into `output_folder` instead.
     pub output_mode: String,
@@ -46,6 +57,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             language: "auto".into(),
+            appearance: Appearance::Auto,
             output_mode: "alongside".into(),
             output_folder: String::new(),
             delete_export_after_write_back: true,
@@ -92,7 +104,8 @@ mod tests {
     use super::*;
 
     fn temp_home(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("colorfm-settings-{name}"));
+        let dir =
+            std::env::temp_dir().join(format!("colorfm-settings-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -102,6 +115,7 @@ mod tests {
         let home = temp_home("missing");
         let settings = load(&home);
         assert_eq!(settings.language, "auto");
+        assert_eq!(settings.appearance, Appearance::Auto);
         assert_eq!(settings.output_mode, "alongside");
         assert!(settings.delete_export_after_write_back);
     }
@@ -111,6 +125,7 @@ mod tests {
         let home = temp_home("roundtrip");
         let mut settings = load(&home);
         settings.language = "en".into();
+        settings.appearance = Appearance::Dark;
         settings.delete_export_after_write_back = false;
         save(&home, &settings).unwrap();
 
@@ -120,11 +135,43 @@ mod tests {
         std::fs::write(path(&home), r#"{"language":"zh-Hans"}"#).unwrap();
         let partial = load(&home);
         assert_eq!(partial.language, "zh-Hans");
+        assert_eq!(partial.appearance, Appearance::Auto);
         assert_eq!(partial.output_mode, "alongside");
         assert!(partial.delete_export_after_write_back);
 
         // The previous key name still decides the same behaviour.
         std::fs::write(path(&home), r#"{"deleteExportAfterImport":false}"#).unwrap();
         assert!(!load(&home).delete_export_after_write_back);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn appearance_survives_window_resizing_and_unknown_modes_keep_other_preferences() {
+        let home = temp_home("appearance");
+        for (mode, wire) in [
+            (Appearance::Light, "light"),
+            (Appearance::Dark, "dark"),
+            (Appearance::Auto, "auto"),
+        ] {
+            let settings = Settings {
+                appearance: mode,
+                ..Settings::default()
+            };
+            save(&home, &settings).unwrap();
+            remember_window(&home, 1100.0, 750.0);
+            let saved = load(&home);
+            assert_eq!(saved.appearance, mode);
+            assert_eq!(serde_json::to_value(&saved).unwrap()["appearance"], wire);
+        }
+        std::fs::write(
+            path(&home),
+            r#"{"appearance":"unknown","language":"en","deleteExportAfterImport":false}"#,
+        )
+        .unwrap();
+        let saved = load(&home);
+        assert_eq!(saved.appearance, Appearance::Auto);
+        assert_eq!(saved.language, "en");
+        assert!(!saved.delete_export_after_write_back);
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

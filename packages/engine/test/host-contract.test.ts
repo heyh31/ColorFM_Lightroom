@@ -14,7 +14,7 @@
  * * the session payload it sends is accepted as-is.
  */
 
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,6 +22,7 @@ import luaparse from "luaparse";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { encodePng16 } from "../../core/src/io/codec/png.js";
+import { makeTiff } from "../../core/test/helpers.js";
 import { startApi, tempApp } from "./helpers.js";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -249,25 +250,29 @@ describe("Lightroom plug-in contract", () => {
   });
 
   it("accepts the session payload the exporter sends", async () => {
-    const content = join(temp.root, "export.tiff.png");
-    const samples = new Uint16Array(24 * 24 * 3);
-    for (let i = 0; i < samples.length; i += 3) {
-      samples[i] = 30000;
-      samples[i + 1] = 20000;
-      samples[i + 2] = 10000;
-    }
-    writeFileSync(content, await encodePng16(24, 24, samples));
+    const directory = join(temp.library, "lightroom", "export-20261121-134800");
+    mkdirSync(directory, { recursive: true });
+    const content = join(directory, "IMG_0001.tif");
+    makeTiff(content, { width: 24, height: 24, rowsPerStrip: 24 });
 
-    // Exactly the fields `EngineClient.createSession` builds in Session.lua.
+    // The window may refresh its filmstrip before the plug-in has posted the
+    // session. This must not sweep a Lightroom export still being handed off.
+    expect((await raw("GET", "/v1/lightroom/history")).status).toBe(200);
+
+    // EngineClient.createSession nests the catalogue fields under "source".
+    const source = {
+      catalog_path: join(temp.root, "Catalog.lrcat"),
+      photo_uuid: "12345",
+      photo_name: "IMG_0001.CR3",
+      raw_path: join(temp.root, "IMG_0001.CR3"),
+    };
+
     const created = await raw("POST", "/v1/lightroom/sessions", {
       content_path: content,
       label: "IMG_0001.CR3",
       strength: 1.0,
       output_path: join(temp.root, "IMG_0001_ColorFM.tif"),
-      catalog_path: join(temp.root, "Catalog.lrcat"),
-      photo_uuid: "uuid-abc",
-      photo_name: "IMG_0001.CR3",
-      raw_path: join(temp.root, "IMG_0001.CR3"),
+      source,
     });
 
     // 201 for a new resource. The plug-in never looks at the status — `LrHttp`
@@ -275,6 +280,7 @@ describe("Lightroom plug-in contract", () => {
     // for every other client, so it is pinned here.
     expect(created.status).toBe(201);
     expect(created.text).toContain('"ok":true');
+    expect(JSON.parse(created.text).data.session.source).toEqual(source);
 
     const id = jsonString(created.text, "id");
     expect(id).toMatch(/^s_/);
@@ -292,7 +298,9 @@ describe("Lightroom plug-in contract", () => {
     expect(jsonString(one.text, "state")).toBe("waiting_for_ui");
     expect(jsonString(one.text, "label")).toBe("IMG_0001.CR3");
     expect(jsonString(one.text, "content_path")).toBe(content);
-    expect(jsonString(one.text, "raw_path")).toBe(join(temp.root, "IMG_0001.CR3"));
+    for (const [key, value] of Object.entries(source)) {
+      expect(jsonString(one.text, key)).toBe(value);
+    }
     expect(jsonNumber(one.text, "strength")).toBe(1);
     // Absent members stay absent rather than becoming `null`, which the
     // scanner would read as the string "null".

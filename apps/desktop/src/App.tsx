@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-import { Engine, describeError, type Session } from "./lib/engine";
+import { Engine, EngineError, describeError, type Session } from "./lib/engine";
 import { I18nContext, createTranslator, resolveLanguage } from "./lib/i18n";
 import { DEFAULT_SETTINGS, loadSettings, type Settings } from "./lib/settings";
 import SettingsSheet from "./SettingsSheet";
@@ -18,11 +18,13 @@ function needsClaim(session: Session) {
 
 export default function App() {
   const [engine, setEngine] = useState<Engine | null>(null);
+  const [unloadedModel, setUnloadedModel] = useState<string | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [refreshId, setRefreshId] = useState(0);
 
   const language = resolveLanguage(settings.language);
   const t = useMemo(() => createTranslator(language), [language]);
@@ -37,6 +39,19 @@ export default function App() {
   useEffect(() => {
     void loadSettings().then(setSettings);
   }, []);
+
+  useLayoutEffect(() => {
+    document.documentElement.lang = language;
+    const dark = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const appearance = settings.appearance;
+      document.documentElement.dataset.theme =
+        appearance === "dark" || appearance === "light" ? appearance : dark.matches ? "dark" : "light";
+    };
+    apply();
+    dark.addEventListener("change", apply);
+    return () => dark.removeEventListener("change", apply);
+  }, [settings.appearance, language]);
 
   // `ColorFM-LR > Settings…` (⌘,) is a native menu item; it only emits an event.
   useEffect(() => {
@@ -67,13 +82,21 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const connecting = useRef(false);
   const connect = useCallback(async () => {
+    if (connecting.current) return;
+    connecting.current = true;
     setBootError(null);
     try {
-      setEngine(await Engine.connect());
+      const connected = await Engine.connect();
+      const health = await connected.health();
+      setUnloadedModel(health.model_loaded ? null : health.model);
+      setEngine(connected);
     } catch (err) {
       setEngine(null);
       setBootError(String(err));
+    } finally {
+      connecting.current = false;
     }
   }, []);
 
@@ -92,6 +115,14 @@ export default function App() {
 
   const sessionRef = useRef<Session | null>(null);
   sessionRef.current = session;
+  const currentEngine = useRef(engine);
+  currentEngine.current = engine;
+  const polling = useRef<Engine | null>(null);
+  const updateSession = useCallback((next: Session) => {
+    if (next.id !== sessionRef.current?.id) return;
+    sessionRef.current = next;
+    setSession(next);
+  }, []);
 
   /**
    * The engine owns the workflow, so the window only mirrors it: pick up a
@@ -99,17 +130,22 @@ export default function App() {
    * Lightroom starts a new one.
    */
   const poll = useCallback(async () => {
-    if (!engine) return;
+    if (!engine || engine !== currentEngine.current || polling.current === engine) return;
+    // A manual refresh and the timer may coincide. A late response must never
+    // restore a closed session or replace the new Lightroom hand-off.
+    polling.current = engine;
+    const current = sessionRef.current;
+    const stillCurrent = () => engine === currentEngine.current && current?.id === sessionRef.current?.id;
 
     const adopt = async (candidate: Session) => {
       const claimed = needsClaim(candidate) ? await engine.claimSession(candidate.id) : candidate;
-      setSession(claimed);
+      if (stillCurrent()) setSession(claimed);
     };
 
     try {
       const active = await engine.listSessions(true);
+      if (!stillCurrent()) return;
       const newest = active.sessions[0];
-      const current = sessionRef.current;
 
       if (!current) {
         if (newest) await adopt(newest);
@@ -128,7 +164,11 @@ export default function App() {
         return;
       }
 
-      const fresh = await engine.getSession(current.id).catch(() => null);
+      const fresh = await engine.getSession(current.id).catch((err) => {
+        if (err instanceof EngineError && err.code === "E_NOT_FOUND") return null;
+        throw err;
+      });
+      if (!stillCurrent() || current !== sessionRef.current) return;
       if (fresh) {
         // Terminal states stay on screen until the user closes them, so
         // "imported" and "canceled" are visible rather than just vanishing.
@@ -155,7 +195,9 @@ export default function App() {
       }
       setPollError(null);
     } catch (err) {
-      setPollError(describeError(err, t));
+      if (stillCurrent()) setPollError(describeError(err, t));
+    } finally {
+      if (polling.current === engine) polling.current = null;
     }
   }, [engine, t]);
 
@@ -167,13 +209,15 @@ export default function App() {
   }, [engine, poll]);
 
   const refresh = useCallback(() => {
+    setRefreshId((id) => id + 1);
     if (pollError) void connect();
     else void poll();
   }, [connect, poll, pollError]);
 
+  const connected = engine && !pollError;
   return (
     <I18nContext.Provider value={i18n}>
-      <div className="app">
+      <div className="app" inert={settingsOpen}>
         <header className="topbar">
           <div className="brand">
             <BrandMark className="mark" />
@@ -181,9 +225,16 @@ export default function App() {
           </div>
 
           <div className="status">
-            <span className={engine ? "dot on" : "dot off"} aria-hidden />
-            <span className="status-text">
-              {engine ? t("engine.connected", { port: engine.port }) : t("engine.offline")}
+            <span className={connected ? "dot on" : bootError || pollError ? "dot off" : "dot"} aria-hidden />
+            <span
+              className="status-text"
+              title={engine ? t("engine.port", { port: engine.port }) : undefined}
+            >
+              {connected
+                ? t("engine.connected")
+                : bootError || pollError
+                  ? t("engine.offline")
+                  : t("engine.working")}
             </span>
             <button
               className="icon-button"
@@ -217,12 +268,22 @@ export default function App() {
             </section>
           )}
 
+          {engine && unloadedModel !== null && (
+            <p className="banner" role="status" title={unloadedModel}>
+              {t("engine.modelUnavailable")}
+            </p>
+          )}
+
           {engine && (
             <Workspace
+              key={`${engine.port}:${session?.id ?? "none"}`}
               engine={engine}
               session={session}
               settings={settings}
-              onRefresh={() => void poll()}
+              settingsOpen={settingsOpen}
+              refreshId={refreshId}
+              onRefresh={poll}
+              onUpdate={updateSession}
               onCloseSession={() => setSession(null)}
             />
           )}

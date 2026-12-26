@@ -6,7 +6,7 @@
  * a banded transform must not change a byte.
  */
 
-import { copyFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, linkSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import sharp from "sharp";
@@ -287,6 +287,22 @@ describe("streaming transform", () => {
   const source = join(dir, "src.tiff");
   makeTiff(source, { width: 120, height: 80, kind: "wide", rowsPerStrip: 8 });
   const table = bake(paramsFromSlice(deterministicParams()), 17);
+
+  it("rejects input aliases before copying or writing rows", () => {
+    const hardLink = join(dir, "hard-link.tiff");
+    const symlink = join(dir, "symlink.tiff");
+    linkSync(source, hardLink);
+    symlinkSync(source, symlink);
+    const before = readFileSync(source);
+    for (const dst of [source, hardLink, symlink]) {
+      expect(() => applyLutWithCancelStrength(source, dst, table, 1, NEVER_CANCELED)).toThrow(/same file/);
+      expect(() => prepareCopy(source, dst)).toThrow(/same file/);
+      expect(() =>
+        runRows(source, dst, 1, { firstRow: 0, rows: 1 }, NEVER_CANCELED, (pixels) => pixels.fill(0)),
+      ).toThrow(/same file/);
+      expect(readFileSync(source).equals(before)).toBe(true);
+    }
+  });
 
   it("produces the same bytes banded as sequentially", () => {
     const single = join(dir, "single.tiff");

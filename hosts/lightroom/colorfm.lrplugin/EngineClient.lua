@@ -426,6 +426,7 @@ function EngineClient.getSession(info, sessionId)
     return {
         id = EngineClient.jsonString(body, "id"),
         state = EngineClient.jsonString(body, "state"),
+        renderDone = EngineClient.jsonBool(body, "render_done"),
         resultPath = EngineClient.jsonString(body, "result_path"),
         errorCode = EngineClient.errorCode(body),
         label = EngineClient.jsonString(body, "label"),
