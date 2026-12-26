@@ -30,6 +30,9 @@ apps/desktop/src-tauri/gen/
 # Leftover slot from the Rust sidecar layout: if a binary is ever dropped here it
 # is 10 MB+ of build output that must not reach the history.
 apps/desktop/src-tauri/binaries/
+*.dmg
+*.app/
+*.iconset/
 
 # Vite keeps its dependency cache inside the project (see apps/desktop/vite.config.ts).
 .vite-cache/
@@ -77,11 +80,11 @@ engine.lock
 # The checkpoint is 118 MB and is linked, not stored: `npm run model:link`
 # points models/colorfm_l.onnx at it, and `COLORFM_MODEL` names the source.
 models/*.onnx
+models/*.onnx.src
 
 # Agent session notes for this workspace; local to the machine.
 .workbuddy/
 .codex/
-.
 
 # ---------------------------------------------------------------------------
 # Secrets
