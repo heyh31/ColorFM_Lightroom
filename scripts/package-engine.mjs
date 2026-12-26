@@ -13,42 +13,29 @@
  *   build/engine/node               the runtime
  *   build/engine/node_modules/      @colorfm/core + the addons
  *
- * Only the host platform's binaries are copied; onnxruntime ships every OS in
- * one package, and 206 MB of the 293 MB is for platforms this build cannot run
- * on.
+ * Node and the native addons must all match the host architecture.
  */
 
 import {
-  chmodSync,
   copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { copyNode, pruneOnnxDuplicates } from "./package-runtime.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = join(ROOT, "build/engine");
 
 function log(message) {
   process.stdout.write(`package-engine: ${message}\n`);
-}
-
-/**
- * Creates the staging directory without emptying it.
- *
- * Everything below is copied with overwrite semantics, and the contents are
- * derived from files that only ever gain or change names between releases, so
- * reusing the directory is both faster and safer than deleting a 220 MB tree
- * before every build.
- */
-function ensure(path) {
-  mkdirSync(path, { recursive: true });
 }
 
 /** Copies the compiled JavaScript of a package, leaving declarations behind. */
@@ -79,7 +66,9 @@ function copyDep(name, { keep } = {}) {
   return to;
 }
 
-ensure(OUT);
+// Tauri bundles this entire directory, including leftovers from older builds.
+rmSync(OUT, { recursive: true, force: true });
+mkdirSync(OUT, { recursive: true });
 
 // --- the engine itself ------------------------------------------------------
 const enginePkg = JSON.parse(readFileSync(join(ROOT, "packages/engine/package.json"), "utf8"));
@@ -100,11 +89,12 @@ copyJs(join(ROOT, "packages/core/dist"), join(coreTo, "dist"));
 const arch = process.arch;
 const platform = process.platform;
 const nativeBin = `bin/napi-v6/${platform}/${arch}`;
-copyDep("onnxruntime-node", {
+const onnx = copyDep("onnxruntime-node", {
   // Keep the wanted subtree *and its ancestors*: filtering a directory out
   // stops the walk before the files under it are ever considered.
   keep: (path) => !path.startsWith("bin") || path === nativeBin || nativeBin.startsWith(`${path}/`) || path.startsWith(`${nativeBin}/`),
 });
+if (platform === "darwin") pruneOnnxDuplicates(join(onnx, nativeBin));
 
 // The bindings' own runtime dependencies: onnxruntime-node is a thin wrapper
 // around onnxruntime-common, and sharp needs a libc probe and a semver parser.
@@ -125,12 +115,11 @@ for (const name of [
 }
 
 // --- the runtime -----------------------------------------------------------
-copyFileSync(process.execPath, join(OUT, "node"));
-chmodSync(join(OUT, "node"), 0o755);
+copyNode(join(OUT, "node"));
 
 const size = (path) => {
   const stats = statSync(path);
   if (!stats.isDirectory()) return stats.size;
   return readdirSync(path).reduce((sum, name) => sum + size(join(path, name)), 0);
 };
-log(`${OUT} (${Math.round(size(OUT) / 1e6)} MB, ${platform}/${arch})`);
+log(`${OUT} (${Math.round(size(OUT) / 1e6)} MB, ${platform}/${arch}, Node ${process.version})`);

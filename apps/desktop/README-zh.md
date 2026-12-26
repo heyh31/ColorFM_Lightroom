@@ -2,8 +2,8 @@
 
 简体中文 | [English](README.md)
 
-macOS 桌面窗口（Tauri 2 + React 19 + Vite 7）。它是**唯一的交互界面**，同时也是引擎的宿主：
-启动时用本机的 Node 拉起 `packages/engine/dist/main.js`、把端口和令牌交给前端，窗口关闭时回收进程。
+macOS 桌面窗口（Tauri 2 + React 19 + Vite 7）负责托管引擎。
+发布版用内置 Node 启动引擎，把端口和令牌交给前端，并管理引擎进程的生命周期。
 
 这里不做任何图像运算——预览、渲染、缩略图全部来自引擎的 HTTP 接口。
 
@@ -78,17 +78,22 @@ npm run desktop:build    # 同上，产物是 .app
 只会打印 `Port 1420 is already in use` 而不说清是谁占的。这个前置检查会打出 PID 和
 可直接粘贴的 `kill` 命令，然后退出。
 
-窗口按这个顺序找引擎：`$COLORFM_ENGINE`（可执行文件）→ `.app/Contents/MacOS/colorfm-engine`
-→ `$COLORFM_ENGINE_ENTRY` → `.app/Contents/Resources/engine/main.js` → 本仓库的
-`packages/engine/dist/main.js`。找到 `.js` 时会先找 Node（`$COLORFM_NODE`、`PATH`、
-`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`~/.volta/bin`、`~/.local/bin`）——
-从 Finder 启动的进程几乎没有 `PATH`，这一步是必需的。
+窗口依次检查 `$COLORFM_ENGINE`（可执行文件）、`.app/Contents/MacOS/colorfm-engine`、
+`$COLORFM_ENGINE_ENTRY` 和 `.app/Contents/Resources/engine/main.js`。开发版还会检查本仓库的
+`packages/engine/dist/main.js`。窗口优先使用入口脚本同目录下的 Node，
+找不到时再检查 `$COLORFM_NODE`、`PATH`、
+`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`~/.volta/bin` 和 `~/.local/bin`。
+从 Finder 启动的进程能通过 `PATH` 找到的目录很少。
 
 构建和开发启动前会检查模型。若 `models/colorfm_l.onnx` 缺失或链接失效，设置
 `COLORFM_MODEL` 指向可用的权重文件，或提供 `models/colorfm_l.onnx.src`。
 已有的有效模型会保留。
 
 打包时会将 Node、引擎、运行时依赖、模型和 Lightroom 插件一起放进应用。
+发布前在仓库根目录运行 `nvm use`，或使用与 `.nvmrc` 一致的 Node 版本。
+macOS 构建只保留与原生依赖匹配的 Node 架构。在 Apple Silicon 上用
+`node -p process.arch` 确认输出为 `arm64`。
+
 首次启动会安装缺失的插件。已有插件不会自动覆盖，升级时可在 Lightroom
 增效工具管理器中重新加载更新后的 `colorfm.lrplugin`。
 

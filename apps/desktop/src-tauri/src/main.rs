@@ -143,9 +143,8 @@ fn resolve_engine() -> Option<EngineLaunch> {
         // Bundled resources: Contents/Resources/engine/main.js.
         entries.push(dir.join("../Resources/engine/main.js"));
     }
-    // Development: this manifest path is baked in at compile time, so the app
-    // started by `tauri dev` finds the build next to the sources it was built
-    // from.
+    // Only local development and tests need the checkout's absolute path.
+    #[cfg(any(debug_assertions, test))]
     entries.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../packages/engine/dist/main.js"));
 
     let entry = entries.into_iter().find(|path| path.is_file())?;

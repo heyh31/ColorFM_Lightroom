@@ -23,7 +23,7 @@
     "format": "prettier --write \"packages/**/*.ts\" \"*.json\" \"packages/*/*.json\"",
     "format:check": "prettier --check \"packages/**/*.ts\"",
     "desktop:dev": "npm --prefix apps/desktop run tauri -- dev",
-    "desktop:build": "npm --prefix apps/desktop run tauri -- build",
+    "desktop:build": "RUSTFLAGS=\"${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build\" npm --prefix apps/desktop run tauri -- build",
     "desktop:web": "npm --prefix apps/desktop run dev",
     "model:link": "node scripts/link-model.mjs",
     "package:engine": "node scripts/package-engine.mjs",

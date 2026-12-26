@@ -2,9 +2,9 @@
 
 [简体中文](README-zh.md) | English
 
-The macOS window (Tauri 2 + React 19 + Vite 7). It is **the only interactive surface** and
-also the engine's host: at launch it starts `packages/engine/dist/main.js` with the Node
-already on the machine, hands the port and token to the webview, and reaps the process on exit.
+The macOS window (Tauri 2 + React 19 + Vite 7) hosts the engine. It starts the
+engine with the bundled Node runtime, hands the port and token to the webview,
+and manages the engine's lifetime.
 
 No image work happens here — previews, renders and thumbnails all come from the engine's
 HTTP API.
@@ -80,10 +80,11 @@ window always starts the engine built from the current sources.
 only prints `Port 1420 is already in use` without saying which process. The preflight prints
 the PID and a ready-to-paste `kill` command, then exits.
 
-The window looks for the engine in this order: `$COLORFM_ENGINE` (an executable),
-`.app/Contents/MacOS/colorfm-engine`, `$COLORFM_ENGINE_ENTRY`,
-`.app/Contents/Resources/engine/main.js`, then this checkout's
-`packages/engine/dist/main.js`. When it finds a `.js` it also needs Node: `$COLORFM_NODE`,
+The window checks `$COLORFM_ENGINE` (an executable),
+`.app/Contents/MacOS/colorfm-engine`, `$COLORFM_ENGINE_ENTRY` and
+`.app/Contents/Resources/engine/main.js` in order. Development builds also check
+`packages/engine/dist/main.js` in this checkout. The app prefers a Node runtime
+next to the entry script. It then checks `$COLORFM_NODE`,
 `PATH`, then `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `~/.volta/bin`,
 `~/.local/bin`. A process started by Finder inherits almost no `PATH`, which is why the
 list is explicit.
@@ -93,7 +94,11 @@ is absent or its symlink is broken, point `COLORFM_MODEL` at a checkpoint or
 supply `models/colorfm_l.onnx.src`. Existing valid models are preserved.
 
 The app bundles Node, the engine, production dependencies, model and Lightroom
-plug-in. It installs a missing plug-in on first launch. To update an existing
+plug-in. For releases, run `nvm use` at the repository root or use the Node
+version in `.nvmrc`. macOS builds keep only the Node architecture that matches
+the native dependencies. Check that `node -p process.arch` prints `arm64` on Apple Silicon.
+
+The app installs a missing plug-in on first launch. To update an existing
 installation, load the updated `colorfm.lrplugin` in Lightroom Plug-in Manager.
 
 ## Comparing and importing
