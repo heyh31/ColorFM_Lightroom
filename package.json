@@ -1,7 +1,7 @@
 {
   "name": "colorfm-lightroom",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "ColorFM colour transfer: model inference, 3D LUT baking and 16-bit TIFF rendering, plus the local HTTP engine that Lightroom talks to.",
   "workspaces": [
